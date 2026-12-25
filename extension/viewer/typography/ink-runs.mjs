@@ -26,9 +26,11 @@ function shadeOf(a, b) {
 // ink. Over a whole span the tints nearly cancel and what is left stays DARK —
 // (68, 33, 0) at most — so there only a dark one is a tint, and a bright span
 // in those hues (orange, goldenrod) keeps its colour. Dark ink in them cannot
-// be told from a tint: brown or steel-blue text reads as black.
+// be told from a tint: brown or steel-blue text reads as black. (A span
+// brighter than any tint measured may stand a little nearer the pure hue: the
+// navy of one template's citations, (0, 20, 115), read as black — R73.)
 const tint = ([r, g, b], local) => {
-  const lo = Math.min(r, b), hi = Math.max(r, b), k = (hi - lo) * 0.15;
+  const lo = Math.min(r, b), hi = Math.max(r, b), k = (hi - lo) * (local || hi < 100 ? 0.15 : 0.2);
   return g > lo + k && g < hi - k && (local || Math.max(r, g, b) <= 200);
 };
 

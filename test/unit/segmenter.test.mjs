@@ -19,6 +19,19 @@ test("emphasizeParts leaves a list label and a statistic's variable plain (R55)"
   assert.equal(parts("a value and an item").find((p) => p.text === "a")?.bold, true, "the article a is still a word");
 });
 
+test("emphasizeParts: bracketed years beside names are prose, not arithmetic (R73)", () => {
+  assert.ok(emphasizeParts("[1936], and Post [1936].", FRACTION, 0, null)?.parts.some((p) => p.bold), "a line of two cited years");
+  assert.equal(emphasizeParts("x[1936] = 1936 + 12", FRACTION, 0, null), null, "an index stays arithmetic");
+});
+
+test("emphasizeParts: a grouped number is one quantity, and a drawn underscore's tail no word (R73)", () => {
+  assert.ok(emphasizeParts(", counting 12,345,678", FRACTION, 0, null)?.parts.some((p) => p.bold));
+  assert.equal(emphasizeParts("max 1,000 + 2,000 = 3,000", FRACTION, 0, null), null, "a sum stays arithmetic");
+  const bold = (t) => emphasizeParts(t, FRACTION, 0, null).parts.filter((p) => p.bold).map((p) => p.text);
+  assert.ok(!bold("the layers res4 x and res5 x are shared").includes("x"));
+  assert.ok(bold("in 2016 a paper").includes("a"));
+});
+
 test("segment covers input exactly", () => {
   const text = "The quick brown-fox, jumps (over) 12 dogs.";
   const joined = segment(text).map((s) => s.text).join("");
@@ -191,6 +204,14 @@ test("ALL-CAPS words (acronyms) are never emphasized", () => {
   assert.ok(cap.parts.some((p) => p.bold));
 });
 
+test("the ending of a number is no word of its own (R73)", () => {
+  for (const t of ["the release 7.25's notes", "the release 7.25’s notes"]) {
+    const { parts } = emphasizeParts(t);
+    assert.ok(!parts.some((p) => p.bold && p.text === "s"), t);
+    assert.ok(parts.some((p) => p.bold && p.text.startsWith("no")), t);
+  }
+});
+
 test("an acronym with a possessive or plural ending is the same label (R59)", () => {
   const { parts } = emphasizeParts("the API’s design on GPUs and the CPU's cache");
   const bolded = parts.filter((p) => p.bold).map((p) => p.text);
@@ -270,6 +291,16 @@ test("emphasizeParts leaves a run-in lead's words plain when it shares the span 
 test("emphasizeParts leaves an operator's name in an inline formula plain", () => {
   const boldWords = (text) => { const r = emphasizeParts(text, FRACTION); const out = []; let w = ""; let b = false; for (const p of r.parts) { if (/^\s+$/.test(p.text)) { if (b) out.push(w); w = ""; b = false; } else { w += p.text; b = b || p.bold; } } if (b) out.push(w); return out.join("|"); };
   assert.ok(!/log|exp/.test(boldWords("a bound of log log n rounds and exp(x) growth")));
+  // "max" and "min" only on their bracket: in prose they are words.
+  assert.ok(!/ma/.test(boldWords("the unit applies f(x) = max(0, x) here")));
+  assert.ok(/ma/.test(boldWords("the max of these")));
   assert.ok(/log/.test(boldWords("we keep a log of every event")));
   assert.ok(/rank/.test(boldWords("we rank the candidates by score")));
+});
+
+test("emphasizeParts: an operator's name before its argument stays plain, elsewhere it is a word (R73)", () => {
+  const bold = (join) => emphasizeParts("the sets are small, with diam", FRACTION, 0, join).parts.filter((p) => p.bold).map((p) => p.text);
+  assert.ok(!bold({ operator: true }).some((b) => "diam".startsWith(b)));
+  assert.ok(bold({ operator: true }).length >= 3, "the words before it keep theirs");
+  assert.ok(bold(null).some((b) => "diam".startsWith(b)));
 });

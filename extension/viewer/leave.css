@@ -1,0 +1,12 @@
+:root { color-scheme: light dark; }
+body {
+  max-width: 560px;
+  margin: 15vh auto;
+  padding: 0 16px;
+  font: 15px/1.5 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+  /* Most pages are there before this is worth reading. */
+  opacity: 0;
+  animation: show 0s 1.5s forwards;
+}
+@keyframes show { to { opacity: 1; } }

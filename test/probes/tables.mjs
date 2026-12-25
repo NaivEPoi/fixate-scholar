@@ -182,10 +182,28 @@ export const probe = (page, { noexempt = false } = {}) => `(async () => {
       // two stacked framed listings/tables). Exemption is per-SPAN within
       // the prose line (mirrors the engine): a short label sharing a
       // baseline with a wordy cell is still an offender if processed.
+      // The words that run on from this span on its line, each a word's space
+      // from the last (a cell stands a column's gap away). The run is judged by
+      // itself where the page row is not one line: the note under a table in
+      // one column shares its baseline with a framed listing in the other, whose
+      // frame crossed "the line".
+      const beside = (lineMap.get(lineKeyOf(r, cr.top)) ?? []).map((el) => ({ el, q: el.getBoundingClientRect() })).sort((a, b) => a.q.left - b.q.left);
+      const at = beside.findIndex((b) => b.el === s);
+      let a = at, b = at;
+      while (a > 0 && beside[a].q.left - beside[a - 1].q.right < r.height * 0.6) a--;
+      while (b >= 0 && b < beside.length - 1 && beside[b + 1].q.left - beside[b].q.right < r.height * 0.6) b++;
+      const run = at < 0 ? [] : beside.slice(a, b + 1);
+      const runWords = words(run.map((x) => x.el.textContent).join(" "));
+      if (${!noexempt} && runWords >= 4 && (run.at(-1).q.right - run[0].q.left) * sx >= (z.x1 - z.x0) * 0.55 && !crossedByRule(run.map((x) => x.q)) &&
+        // (nor any other cell of its row in the zone)
+        !crossedByRule(beside.filter((x) => (x.q.left - cr.left) * sx >= z.x0 - 2 && (x.q.right - cr.left) * sx <= z.x1 + 2).concat(run).map((x) => x.q))) break;
       if (proseKeys.has(lineKeyOf(r, cr.top))) {
         const t = s.textContent.trim();
         const slw = words(t);
         if (slw >= 2 || (slw >= 1 && t.length >= 12)) break; // part of the prose flow
+        // ...or joined to it: ". Listing" after an italic name after "the
+        // response from".
+        if (runWords >= 3) break;
       }
       // --why: the inputs the prose exemption above judged, so a FALSE POSITIVE
       // can be diagnosed instead of guessed at. lineW/zoneW are canvas px; the

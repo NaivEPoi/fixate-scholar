@@ -91,6 +91,9 @@ export class CitationPopup {
     const el = document.createElement("div");
     el.className = "fx-cite-popup";
     el.hidden = true;
+    el.tabIndex = -1; // focused when a card is opened from the keyboard
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-label", "Reference");
     el.addEventListener("mouseenter", () => clearTimeout(this.#timer));
     el.addEventListener("mouseleave", () => {
       if (!this.#pinned) this.scheduleHide();
@@ -98,6 +101,17 @@ export class CitationPopup {
     document.getElementById("viewerContainer").append(el);
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") this.hide();
+    });
+    // The card stands after every page, so Tab out of it went to wherever the
+    // last rendered page ends. It closes instead, and Tab goes on from the
+    // citation: back to it, or to what follows it.
+    el.addEventListener("keydown", (e) => {
+      if (e.key !== "Tab" || e.ctrlKey || e.altKey || e.metaKey) return;
+      const stops = [...el.querySelectorAll("a[href], button:not([disabled]), textarea")];
+      const at = stops.indexOf(document.activeElement);
+      if (e.shiftKey ? at > 0 : at < stops.length - 1) return;
+      this.hide();
+      if (e.shiftKey) e.preventDefault();
     });
     document.addEventListener("pointerdown", (e) => {
       if (this.#pinned && !el.contains(e.target) && e.target !== this.#anchor) {
@@ -139,13 +153,26 @@ export class CitationPopup {
   }
 
   hide() {
+    // Focus inside the card goes back to its citation (or, if that has been
+    // rebuilt meanwhile, to the document), not to the top of the page.
+    if (this.#el?.contains(document.activeElement)) {
+      const back = this.#anchor?.isConnected ? this.#anchor : document.getElementById("viewerContainer");
+      back?.focus({ preventScroll: true });
+    }
     if (this.#el) this.#el.hidden = true;
     this.#pinned = false;
     this.#anchor = null;
     this.#entries = [];
   }
 
-  showNow(entries, anchor, { pinned = false, index = 0 } = {}) {
+  /** The pinned card's citation was rebuilt (its page was drawn again). */
+  reanchor(anchor) {
+    if (!this.#pinned || !this.#anchor || this.#anchor.isConnected) return;
+    this.#anchor = anchor;
+    this.#position();
+  }
+
+  showNow(entries, anchor, { pinned = false, index = 0, focus = false } = {}) {
     clearTimeout(this.#timer);
     this.#pinned = pinned;
     this.#entries = entries;
@@ -154,6 +181,7 @@ export class CitationPopup {
     this.#index = Math.min(Math.max(index | 0, 0), Math.max(entries.length - 1, 0));
     this.#anchor = anchor;
     this.#render();
+    if (focus) this.#el.focus({ preventScroll: true });
   }
 
   #render() {
@@ -167,6 +195,7 @@ export class CitationPopup {
 
     const body = document.createElement("div");
     body.className = "fx-cite-body";
+    if (this.#pinned) body.setAttribute("aria-live", "polite"); // the lookup's answer arrives later
     el.append(body, this.#actions(entry));
 
     if (entry.unresolved) {
@@ -256,6 +285,7 @@ export class CitationPopup {
     close.type = "button";
     close.textContent = "✕";
     close.title = "Close";
+    close.setAttribute("aria-label", "Close");
     close.addEventListener("click", () => this.hide());
     head.append(close);
     return head;
@@ -265,12 +295,17 @@ export class CitationPopup {
     const b = document.createElement("button");
     b.type = "button";
     b.textContent = text;
+    b.setAttribute("aria-label", delta < 0 ? "Previous reference" : "Next reference");
     b.disabled =
       (delta < 0 && this.#index === 0) ||
       (delta > 0 && this.#index === this.#entries.length - 1);
     b.addEventListener("click", () => {
       this.#index += delta;
       this.#render();
+      // The button pressed was rebuilt: stay on it, or on the other at the end.
+      const [prev, next] = this.#el.querySelectorAll(".fx-cite-pager button");
+      const same = delta < 0 ? prev : next;
+      (same?.disabled ? (delta < 0 ? next : prev) : same)?.focus({ preventScroll: true });
     });
     return b;
   }
@@ -512,6 +547,7 @@ export class CitationPopup {
     panel.className = "fx-cite-bib";
     const ta = document.createElement("textarea");
     ta.readOnly = true;
+    ta.setAttribute("aria-label", "BibTeX");
     ta.rows = 7;
     ta.value = "Loading BibTeX…";
     const bar = document.createElement("div");
@@ -550,7 +586,7 @@ export class CitationPopup {
   #position() {
     const el = this.#el;
     const container = document.getElementById("viewerContainer");
-    if (!el || !container || !this.#anchor) return;
+    if (!el || !container || !this.#anchor?.isConnected) return;
     const cRect = container.getBoundingClientRect();
     const aRect = this.#anchor.getBoundingClientRect();
     const pRect = el.getBoundingClientRect();

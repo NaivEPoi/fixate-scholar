@@ -21,7 +21,9 @@ export const probe = (p, { max, examined }) => `(async () => {
       const pv = window.PDFViewerApplication.pdfViewer.getPageView(${p - 1});
       if (!pv || !pv.textLayer) return null;
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-      const out = { checked: 0, hits: pv.div.querySelectorAll('.fx-cite-hit').length, brackets: 0, wrongCard: [], wrongTarget: [] };
+      // hits is boxes, several to a citation and as many as its emphasis cuts it
+      // into; a citation has one tab stop, so cites is the count that shows one lost.
+      const out = { checked: 0, hits: pv.div.querySelectorAll('.fx-cite-hit').length, cites: pv.div.querySelectorAll('.fx-cite-hit[tabindex]').length, brackets: 0, wrongCard: [], wrongTarget: [] };
 
       // Page text exactly as the annotator assembles it, or the offsets below
       // address different characters than the hit-targets were built from.
@@ -114,6 +116,7 @@ export const create = () => ({
   wrongCard: 0,
   wrongTarget: 0,
   annotated: 0,
+  cites: 0,
   bracketed: 0,
 });
 
@@ -122,6 +125,7 @@ export function add(state, p, r) {
   state.pages++;
   state.examined += r.checked;
   state.annotated += r.hits;
+  state.cites += r.cites;
   state.bracketed += r.brackets;
   const out = [];
   for (const w of r.wrongTarget) {
@@ -141,7 +145,7 @@ export function add(state, p, r) {
 export function summarize(state) {
   const out = [
     `TOTAL multi-key cites=${state.examined} wrongTarget=${state.wrongTarget} wrongCard=${state.wrongCard} ` +
-    `hitTargets=${state.annotated} bracketsInText=${state.bracketed}`,
+    `citations=${state.cites} hitTargets=${state.annotated} bracketsInText=${state.bracketed}`,
   ];
   const err = [];
   let ok = true;

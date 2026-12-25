@@ -567,14 +567,18 @@ function splitByIndent(body) {
   if (!sawIndent) {
     const merged = [];
     let acc = null;
+    // Each line is tested once (a year cannot span the join): re-joining the
+    // entry per line was quadratic when no line closed it.
+    let sawYear = false;
     for (const l of body) {
       if (!acc) {
         acc = [l];
+        sawYear = false;
       } else {
         acc.push(l);
       }
-      const text = acc.map((x) => x.text).join(" ");
-      if (YEAR.test(text) && /[.”"]\s*$/.test(l.text)) {
+      sawYear ||= YEAR.test(l.text);
+      if (sawYear && /[.”"]\s*$/.test(l.text)) {
         merged.push(acc);
         acc = null;
       }
@@ -893,7 +897,11 @@ const REF_LEADER =
 // REVTeX names a subsection by its section's numeral and a letter apart
 // ("Sec. II B"): the letter rides with the numeral when a period, comma or
 // the line's end follows it; "Section II A new method" keeps its "A" (R55).
-const REF_ROMAN = "(?:(?<=[a-zA-Z~])|\\b)[IVXLCDM]{1,8}(?:-[A-Za-z\\d]+)?\\b(?:\\s[A-H](?=[.,;:)]|\\s*$))?";
+// (An appendix lettered C or D reads as a numeral too, and has subsections:
+// "Section C.1" was coloured up to its point — R73. Two capitals after the
+// hyphen are a name's, unless they are numerals too: "algorithms CL-ABC" is no
+// reference, "Tables II-IV" is one.)
+const REF_ROMAN = "(?:(?<=[a-zA-Z~])|\\b)[IVXLCDM]{1,8}(?:\\b(?:\\.\\d+)+)?(?!-(?![IVXLCDM]+\\b)[A-Z]{2})(?:-[A-Za-z\\d]+(?:\\.\\d+)*)?\\b(?:\\s[A-H](?=[.,;:)]|\\s*$))?";
 // The right-hand side of a range is a number in its own right: without the
 // trailing `(?:\.\d+)*` the match of "Section 3.1-3.4" stopped at "3.1-3",
 // colouring the reference up to the middle of its own second number and
@@ -901,7 +909,7 @@ const REF_ROMAN = "(?:(?<=[a-zA-Z~])|\\b)[IVXLCDM]{1,8}(?:-[A-Za-z\\d]+)?\\b(?:\
 const REF_NUM =
   "\\d+(?:\\.\\d+)*(?:-[A-Za-z\\d]+(?:\\.\\d+)*)?(?:\\([a-z\\d]+\\)|[a-z](?![a-zA-Z]))?";
 const REF_PAREN_NUM = "\\(\\d+(?:\\.\\d+)*[a-z]?\\)";
-const REF_ALPHA = "(?:(?<=[a-zA-Z~])|\\b)[A-Z]\\b(?:\\.\\d+)?";
+const REF_ALPHA = "(?:(?<=[a-zA-Z~])|\\b)[A-Z]\\b(?:\\.\\d+)*";
 const REF_ITEM = "(?:" + REF_PAREN_NUM + "|" + REF_NUM + "|" + REF_ROMAN + "|" + REF_ALPHA + ")";
 /** A line ending in a reference's leader word — "…as we saw in the proof of
  *  Theorem" — whose number begins the next line. The engine keeps a bare
@@ -936,12 +944,22 @@ const INTERNAL_REF = new RegExp(
 // the sign, on the same line or the one above.
 const LEGAL_BEFORE = /(?:\d\s*(?:C\.?\s?F\.?\s?R\.?|U\.?\s?S\.?\s?C\.?)|\bCode)\s*$/;
 
+// After a leader in the singular a bare comma ends the reference: "Of the 23 in
+// Table 2, 18 are new", "in Figure 5, P" + "LAIN" (a name in faked small caps)
+// painted the next number, or the name's capital, as a second table or figure
+// (R73). A list there has its "and" ("Table 2, 3 and 4"), or stands whole in
+// brackets ("(Eq. 2, 3)", "(Figure 5, B)").
+const SINGULAR_LEADER = /^(?!§)[A-Za-z]*[A-Za-rt-z]\.?\s*~?\s*(?=[\dA-Z(])/;
+const COMMA_LIST = /^([^,]*[^,\s])\s*,(?!.*(?:\band\b|&))/s;
+
 /** Character ranges of in-paper references in a text string. */
 export function findInternalRefs(text) {
   const out = [];
   for (const m of text.matchAll(INTERNAL_REF)) {
     if (m[0].startsWith("§") && LEGAL_BEFORE.test(text.slice(Math.max(0, m.index - 24), m.index))) continue;
-    out.push({ start: m.index, end: m.index + m[0].length });
+    let end = m.index + m[0].length;
+    if (SINGULAR_LEADER.test(m[0]) && !/^\s*[)\]]/.test(text.slice(end, end + 4))) end = m.index + (COMMA_LIST.exec(m[0])?.[1].length ?? m[0].length);
+    out.push({ start: m.index, end });
   }
   return out;
 }
@@ -972,7 +990,10 @@ export function findInternalRefsAcrossBreaks(text) {
       // "t", twice in the formula on the line above "Fig-" / "ure 1" — a
       // public paper, ICCV layout). No hyphenation leaves a single letter
       // for the next line, so that is never the continuation.
-      const m = /^(?:\u0000?\n(?:(?![a-z])[^\n\u0000]{0,8}|[a-z](?=\n))){0,3}\n(?=[a-z])/.exec(text.slice(i + 1));
+      // After a CAPITAL only the very next line counts: the hyphen of a
+      // lettered section range ends in one, and the short lines after it were
+      // seen through to the next paragraph's words (R73).
+      const m = (/[A-Z]/.test(text[i - 1]) ? /^\n(?=[a-z])/ : /^(?:\u0000?\n(?:(?![a-z])[^\n\u0000]{0,8}|[a-z](?=\n))){0,3}\n(?=[a-z])/).exec(text.slice(i + 1));
       if (m) {
         if (m[0].length > 1) gaps.push([i + 1, i + 1 + m[0].length]);
         i += m[0].length; // drop the hyphen, the breaks and the short lines
@@ -1093,16 +1114,29 @@ const CITE_YEARS = "(?:19|20)\\d{2}[a-z]?(?:\\s*[,;]\\s*(?:(?:19|20)\\d{2}[a-z]?
 // capitals, one text operator in a hostile PDF, held the viewer's thread
 // for six seconds, and a few hundred thousand held it for minutes (R55
 // security review). With it the same input scans in a millisecond.
+// The run of further names is bounded for the same reason: over thousands of
+// capitalised words with no punctuation, every word start scanned to the end.
 // ...or right after an elided particle of one letter and an apostrophe
 // ("d’Ascoli et al. (2021)", "l’Ecuyer (1999)"), itself at a word start:
 // the only start such a name has, and the word-start rule alone lost it
 // (R55 review). "xd'Aspremont (2008)" still matches nothing.
 const NARRATIVE_CITE = new RegExp(
-  `(?:(?<![\\p{L}\\p{M}¨´ˆ˜'’-])|(?<=(?<![\\p{L}\\p{M}])[dDlL]['’]))((?:${CITE_PARTICLE}\\s+)?${CITE_NAME}(?:\\s+(?:et\\s+al\\.?|and|&|${CITE_PARTICLE}|${CITE_NAME}))*)\\s*[[(](${CITE_YEARS})[\\])]`,
+  `(?:(?<![\\p{L}\\p{M}¨´ˆ˜'’-])|(?<=(?<![\\p{L}\\p{M}])[dDlL]['’]))((?:${CITE_PARTICLE}\\s+)?${CITE_NAME}(?:\\s+(?:et\\s+al\\.?|and|&|${CITE_PARTICLE}|${CITE_NAME})){0,40})\\s*[[(](${CITE_YEARS})[\\])]`,
   "gu",
 );
 // Words that look like a surname but introduce a NUMBER, not an author.
 const NOT_A_SURNAME = /^(Table|Figure|Fig|Section|Sec|Eq|Equation|Chapter|Appendix|Algorithm|Theorem|Lemma|Definition|Part|Step|Line|No|Vol|Ref)$/i;
+// Words that open the SENTENCE a narrative citation stands in, capital and all:
+// "Later van Hasselt (2010)", "In Church [1936]" took the word into the name
+// and coloured it with the citation (R73). Only before a further name.
+const CITE_SENTENCE_LEAD = new RegExp(
+  `^(?:(?:After|Also|Although|And|As|Because|Before|Both|But|By|Earlier|Early|Finally|Following|For|From|Hence|Here|How|However|If|In|Indeed|Instead|Later|Like|More|Most|Moreover|Next|Notably|Now|Or|Per|Previously|Recently|See|Similarly|Since|So|Subsequently|That|The|Then|These|This|Though|Thus|To|Unlike|Until|Using|What|When|Where|Whereas|While|With|Work|Yet)\\s+)+(?=\\p{Lu}|${CITE_PARTICLE}\\s)`,
+  "u",
+);
+// ...and those of them that are nobody's name, wherever they stand: a heading's
+// capitals run on into the sentence under it, "3.1 Training the Model" and
+// "Unlike Peters et al. (2018a)" (R73, a public paper).
+const CITE_SENTENCE_INNER = /^.*\s(?:After|Although|Because|Before|Finally|Following|Hence|However|Indeed|Instead|Moreover|Notably|Previously|Recently|Similarly|Since|Subsequently|Though|Thus|Unlike|Until|Whereas|While)\s+(?=\p{Lu})/su;
 // A page/section locator printed BETWEEN author-year citations, which
 // AUTHOR_YEAR_CITE admits: "(Smith 2019, p. 12; Jones 2020)". It belongs to the
 // citation before it, unlike every other yearless piece, which belongs to the
@@ -1372,7 +1406,9 @@ export function findCitations(text, options = {}) {
       const yAt = partStart + part.indexOf(y);
       spans.push({ key, start: yAt, end: yAt + y.length });
     }
-    if (keys.length) out.push({ start: m.index, end: m.index + m[0].length, keys, keySpans: spans });
+    const inner = CITE_SENTENCE_INNER.exec(m[1])?.[0].length ?? 0;
+    const lead = inner + (CITE_SENTENCE_LEAD.exec(m[1].slice(inner))?.[0].length ?? 0);
+    if (keys.length) out.push({ start: m.index + lead, end: m.index + m[0].length, keys, keySpans: spans });
   }
   out.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
   // Drop overlaps: the annotator wraps each range in the span's text, so two

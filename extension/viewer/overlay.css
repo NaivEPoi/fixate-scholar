@@ -528,6 +528,15 @@
   pointer-events: none !important;
 }
 
+/* A citation reached with the Tab key; a click leaves no ring. */
+.fx-cite-hit:focus { outline: none; }
+.fx-cite-hit:focus-visible {
+  outline: 2px solid #1a73e8;
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+.fx-cite-popup:focus { outline: none; }
+
 /* Floating toolbar and annotation editor toolbars must sit above the reading
    mode masks and citation hit-targets. */
 .textLayer:has(.editToolbar) {

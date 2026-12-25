@@ -10,7 +10,7 @@
 // whatever was in it, so "jams = 0, narrow = 0 across all 18 combinations"
 // (R39) was a number somebody had to read rather than a check that could fail.
 // Usage: node test/matrix-fonts.mjs [paper] [page] [--browser=chrome|edge] [--zoom=N] [--find="text"]
-//        node test/matrix-fonts.mjs --url=<pdf> --page=N [--label=name]   # any document, headless Edge
+//        node test/matrix-fonts.mjs --url=<pdf> [--page=N] [--label=name]   # any document, headless Edge
 // With --url the run is headless (no window) on a port and profile of its own,
 // so test/sweep.mjs can drive it over the public corpus; screenshots are named
 // by --label. Without it, the original two-paper run in a visible window.
@@ -26,7 +26,8 @@ const opt = (n) => process.argv.slice(2).find((a) => a.startsWith(`--${n}=`))?.s
 const URLV = opt("url") ?? null;
 const LABEL = (opt("label") ?? "doc").replace(/[^A-Za-z0-9._-]/g, "_");
 const FILTER = POS[0] ?? "USENIX (code + algorithms)";
-const PAGE = parseInt(opt("page") ?? POS[1] ?? "14", 10);
+// Any document has prose on page 2; page 14 is the two papers' own.
+const PAGE = parseInt(opt("page") ?? POS[1] ?? (URLV ? "2" : "14"), 10);
 const ZOOMV = parseFloat(process.argv.slice(2).find((a) => a.startsWith("--zoom="))?.slice(7) ?? "1.25");
 const BROWSER = process.argv.slice(2).find((a) => a.startsWith("--browser="))?.slice(10) ?? (URLV ? "edge" : "chrome");
 const NEEDLE = JSON.stringify(process.argv.slice(2).find((a) => a.startsWith("--find="))?.slice(7) ?? "We address");

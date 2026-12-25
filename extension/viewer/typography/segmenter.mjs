@@ -100,10 +100,17 @@ function stripCitationsAndRefs(text) {
 // standing ones: "x(1)" is a function applied, and stays counted (R64, a
 // private paper).
 const FUNCTION_WORD_LC = /(?<!\p{L})(?:the|of|and|or|to|in|is|are|for|with|by|as|on|at|from|that|see)(?!\p{L})/u;
+// ...and years in brackets after the authors' names, "[1936], and Post [1936]."
+// (R73): the first of them has its name on the line above.
+const YEAR_REF = /(?<![\p{L}\d)\]])\[(?:1[89]|20)\d\d[a-z]?(?:,\s*(?:1[89]|20)\d\d[a-z]?)*\]/gu;
+// ...and a quantity written with its thousands apart, ", <word> 1,234,567"
+// (R73, a private paper): one number, not eight signs, beside a word.
+const GROUPED = /(?<![\p{L}\d.,])\d{1,3}(?:,\d{3})+(?![\d,]*\d|\p{L})/gu;
 const EQ_REF = /(?<![\p{L}\d)\]])\(\d{1,3}[a-z]?\)/gu;
 const MATHY = (text) => {
   let clean = stripCitationsAndRefs(text);
-  if (FUNCTION_WORD_LC.test(clean)) clean = clean.replace(EQ_REF, " ");
+  if (FUNCTION_WORD_LC.test(clean)) clean = clean.replace(EQ_REF, " ").replace(YEAR_REF, " ");
+  if (/(?<!\p{L})\p{Ll}{4,}(?!\p{L})/u.test(clean) && !/[=+*/^<>|\\∑∏∫√±×÷≤≥≈≠]/.test(clean)) clean = clean.replace(GROUPED, "0");
   const letters = (clean.match(/\p{L}/gu) || []).length;
   const mathChars = (clean.match(/[\d=+*/^<>|\\∑∏∫√∞±×÷∈∉∀∃≤≥≈≠⊂⊃∪∩→←↔]/gu) || []).length;
   return mathChars > letters;
@@ -221,22 +228,21 @@ function linkRanges(text) {
  * LAST word that continues into the next span — the prefix is sized against
  * the whole word, not the fragment.
  */
-const MATH_OPERATOR = /^(?:log|ln|exp|sin|cos|tan|arg|argmax|argmin|sup|lim|det|dim|ker|sgn|diag|rank|poly|polylog)$/;
-export function emphasizeParts(text, opts = {}, startWordIndex = 0, join = {}) {
-  if (!text || MATHY(text)) return null;
+/** Text emphasizeParts leaves whole: mathematics, or a piece of a wrapped address. */
+export function leftWhole(text) {
+  if (!text || MATHY(text)) return true;
   // A space-free fragment containing a path/address separator is the
   // continuation of a wrapped URL or email — leave it whole. EXCEPT the
   // slashed-word-pair prose pattern ("and/or", "read/write",
   // "input/output."): exactly two plain words around ONE slash, with
   // optional sentence punctuation, is text, not a path.
   const frag = text.trim();
-  if (
-    /^\S+$/.test(frag) &&
-    /[/@]/.test(frag) &&
-    !/^[A-Za-zÀ-ɏ'’-]+\/[A-Za-zÀ-ɏ'’-]+[.,;:]?$/.test(frag)
-  ) {
-    return null;
-  }
+  return /^\S+$/.test(frag) && /[/@]/.test(frag) &&
+    !/^[A-Za-zÀ-ɏ'’-]+\/[A-Za-zÀ-ɏ'’-]+[.,;:]?$/.test(frag);
+}
+const MATH_OPERATOR = /^(?:log|ln|exp|sin|cos|tan|arg|argmax|argmin|max|min|sup|lim|det|dim|ker|sgn|diag|rank|poly|polylog)$/;
+export function emphasizeParts(text, opts = {}, startWordIndex = 0, join = {}) {
+  if (leftWhole(text)) return null;
   const { saccade = 1 } = opts;
   // Font-only mode: the span is still processed (masked + re-rendered, so a
   // bundled reading face applies), but nothing is emphasized.
@@ -292,11 +298,18 @@ export function emphasizeParts(text, opts = {}, startWordIndex = 0, join = {}) {
     const after = segs.slice(segIndex + 1, segIndex + 3).map((x) => x.text).join("");
     const enumerator = seg.text.length === 1 && prevText.endsWith("(") && after.startsWith(")");
     const variable = seg.text.length <= 2 && /^\s*[=<>≤≥≠]/.test(after);
+    // The tail of an identifier whose underscore is a drawn rule, and so no
+    // character: "conv2_x" reads "conv2 x", and its x went bold (R73).
+    // ...and the ending of a number: "7.25's" (the segmenter ends the number at its apostrophe).
+    const orphan = /^[b-hj-z]$/.test(seg.text) && /[A-Za-z]\d+ $/.test(text.slice(Math.max(0, start - 12), start)) ||
+      seg.text === "s" && /\d['’]$/.test(text.slice(0, start));
     // An operator's name set in the text face inside an inline formula
     // ("exp(", "log log n"): the name directly on its bracket, or doubled.
     const opName = MATH_OPERATOR.test(seg.text) &&
       (after.startsWith("(") || MATH_OPERATOR.test(segs[segIndex + 2]?.text ?? "") && /^\s$/.test(segs[segIndex + 1]?.text ?? "") ||
-        MATH_OPERATOR.test(segs[segIndex - 2]?.text ?? "") && /^\s$/.test(prevText));
+        MATH_OPERATOR.test(segs[segIndex - 2]?.text ?? "") && /^\s$/.test(prevText)) ||
+      // ...or the span's last word, and the engine saw its argument after it.
+      !!join?.operator && segs.slice(segIndex + 1).every((x) => !x.text.trim());
     // The capitals test reads the word as READ: a span's last word that the
     // next span continues (`join.tail`) is measured with that continuation.
     // A faked small-caps word is a full-height capital ending one span and
@@ -317,7 +330,7 @@ export function emphasizeParts(text, opts = {}, startWordIndex = 0, join = {}) {
       inLink ||
       !PLAIN_WORD.test(seg.text) ||
       CAPITALS.test(seg.text) || CAPITALS.test(asRead) ||
-      enumerator || variable || opName
+      enumerator || variable || opName || orphan
     ) {
       parts.push({ text: seg.text, bold: false });
       continue;

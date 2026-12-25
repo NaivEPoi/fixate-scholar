@@ -140,10 +140,18 @@ export const FONT_WEIGHTS = ["400", "700"];
 // make the both-pieces-are-words test fire on nonsense.
 export const WORDLIST_PKG = "wordlist-english@1.2.1";
 const WORDLIST_BANDS = [10, 20, 35, 40, 50, 55, 60, 70];
+// Pinned like the fonts: the release ships both files, so a CDN or package
+// compromise must fail the build. The first is of the generated text (sorted,
+// so deterministic); bumping the package or the bands means updating it.
+const WORDLIST_SHA256 = "97e841a333223372820dc7bef933401f39adb986154a53c945cd6150c5b02c18";
+const WORDLIST_NOTICE_SHA256 = "0431713bc793bcaee462a3bf3f1d878cfde1651808863fc6a85dda2a9ea6f189";
 
-export async function fetchWordList() {
-  const outDir = join(root, "extension", "vendor", "words");
-  mkdirSync(outDir, { recursive: true });
+function checkPinned(what, data, expected) {
+  const hash = createHash("sha256").update(data).digest("hex");
+  if (hash !== expected) throw new Error(`${what}: sha256 ${hash} is not the pinned ${expected} — nothing written`);
+}
+
+export async function fetchWordList(outDir = join(root, "extension", "vendor", "words")) {
   const words = new Set();
   for (const band of WORDLIST_BANDS) {
     // english-* is the shared core; american-* adds the US spellings.
@@ -165,10 +173,15 @@ export async function fetchWordList() {
   // which costs the file's own size in memory instead of the ~7x a Set of that
   // many short strings would.
   const text = "\n" + [...words].sort().join("\n") + "\n";
-  writeFileSync(join(outDir, "english.txt"), text, "utf8");
   const notice = await fetch(`https://cdn.jsdelivr.net/npm/${WORDLIST_PKG}/Copyright`);
   if (!notice.ok) throw new Error(`SCOWL copyright download failed (${notice.status})`);
-  writeFileSync(join(outDir, "COPYRIGHT"), await notice.text(), "utf8");
+  const noticeBytes = Buffer.from(await notice.arrayBuffer());
+  // Both are checked before either is written.
+  checkPinned("Word list", text, WORDLIST_SHA256);
+  checkPinned("SCOWL copyright notice", noticeBytes, WORDLIST_NOTICE_SHA256);
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(outDir, "english.txt"), text, "utf8");
+  writeFileSync(join(outDir, "COPYRIGHT"), noticeBytes);
   console.log(
     `Word list vendored to ${outDir}: ${words.size} words, ${(text.length / 1024).toFixed(0)} KB` +
       ` (SCOWL bands ${WORDLIST_BANDS.join("+")})`,

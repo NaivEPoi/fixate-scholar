@@ -15,10 +15,10 @@
 // Everything is reversible: pristine markup is kept in a WeakMap and restored
 // on toggle-off. Work happens in idle-time chunks to avoid jank.
 
-import { emphasizeParts } from "./segmenter.mjs";
+import { emphasizeParts, leftWhole } from "./segmenter.mjs";
 import { findCitations, findInternalRefs, REF_LEADER_END, REF_ITEM_START } from "../references/parser.mjs";
 import { scanRules } from "./rules.mjs";
-import { artUnder, barsNear, vectorArt } from "./vector-art.mjs";
+import { artUnder, barsNear, misnamedWords, printedWords, vectorArt } from "./vector-art.mjs";
 import { colourRuns, inkColour, wrapInk } from "./ink-runs.mjs";
 import { anchorNear } from "./pdfhints.mjs";
 import { buildLines, pageFeatures, textShape, tokensOfItems } from "./line-features.mjs";
@@ -354,7 +354,31 @@ function spaceEmOf(span, mode) {
   if (em > 0.05 && em < 0.6) SPACE_EM.set(mode, em); // (a fallback face not yet swapped in is not remembered as zero)
   return em > 0.05 && em < 0.6 ? em : 0;
 }
-function joinRuns(allPairs) {
+// The same for a face of the document's own, by its family: null where it is not
+// known. (A face whose space glyph has no width at all is common: PDF text
+// positions its words and need not print a space.)
+const EMBEDDED_SQUEEZE = 0.96; // the least --scale-x given for the sake of the spaces
+const TRIMMED_SPACE_EM = 0.25;
+const EMBEDDED_SPACE = new Map();
+let embeddedCtx = null;
+function embeddedSpaceEm(span) {
+  const family = span.style.fontFamily;
+  if (!family) return null;
+  let em = EMBEDDED_SPACE.get(family);
+  if (em === undefined) {
+    em = null;
+    try {
+      embeddedCtx ??= document.createElement("canvas").getContext("2d");
+      embeddedCtx.font = `100px ${family}`;
+      em = embeddedCtx.measureText("a a").width / 100 - embeddedCtx.measureText("aa").width / 100;
+      if (!(em > -0.01 && em < 0.6)) em = null;
+    } catch { em = null; }
+    if (EMBEDDED_SPACE.size > 400) EMBEDDED_SPACE.clear();
+    EMBEDDED_SPACE.set(family, em);
+  }
+  return em === null ? null : Math.max(0, em);
+}
+export function joinRuns(allPairs) {
   const out = new Map();
   for (let k = 1; k < allPairs.length; k++) {
     const a = allPairs[k - 1];
@@ -406,8 +430,9 @@ function joinRuns(allPairs) {
     // the word after it was a continuation and lost its emphasis.
     const aTrim = aText.trim();
     if ([...aTrim].length <= 2 && /^[ƀ-ʯ]+$/.test(aTrim)) continue;
-    const head = HEAD_FRAG.exec(aText.slice(-64))?.[0]; // bounded, as above
     const tail = TAIL_FRAG.exec(bText)?.[0];
+    // (A unit under its micro sign is one word too: "1 μPa" had its P in bold, R73.)
+    const head = HEAD_FRAG.exec(aText.slice(-64))?.[0] ?? (tail?.length <= 3 ? /[\u00b5\u03bc]$/.exec(aText)?.[0] : undefined); // bounded, as above
     if (!head || !tail) continue;
     out.set(a.div, { ...(out.get(a.div) ?? {}), tail, next: b.div });
     out.set(b.div, { ...(out.get(b.div) ?? {}), head, prev: a.div });
@@ -441,6 +466,9 @@ const RULE_PPU = 2;
 // A baseline render that has not settled by then is cancelled: they run one
 // at a time, so one that never settled would hold every later page's rules.
 const RULE_RENDER_MS = 8000;
+// A page of more drawing operators than this is not parsed a second time for
+// its vector art: a plot of a million took 14 s, and every pass waited (R73).
+const ART_MAX_OPS = 400000;
 // Table-zone line buckets. Five CSS px at the page-fit (~1.24) that tables.mjs
 // validated; a paragraph continuation may sit ≤ ZONE_CONT_LINES buckets below.
 const ZONE_LINE_Q = 4;
@@ -513,6 +541,29 @@ function nextBoxInto(box, n, k, L, R, T, B) {
   return n;
 }
 
+// A line of prose that ends in an accent of its own: TeX sets the accent of a
+// math letter ("from x̃") before the letter, in the text font, and the text item
+// took it along.
+const EDGE_ACCENT = /[\s([{][\u00a8\u00b4\u0060\u00af\u02c6\u02c7\u02d8-\u02dd\u0300-\u036f]+\s*$/;
+
+/** Take the accent at the end of a processed span out of its layout: it stays in
+ *  the text (selection, search, copy) and takes no room and no ink. */
+function tuckAccent(span) {
+  if (span.querySelector("fx-acc")) return;
+  const walker = document.createTreeWalker(span, NodeFilter.SHOW_TEXT);
+  let last = null;
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) if (n.data) last = n;
+  // (By the accents themselves: Unicode counts the circumflex and the caron,
+  // U+02C6 and U+02C7, as LETTERS, and "from P̂" kept a second hat.)
+  const m = last?.data.match(/[\u00a8\u00b4\u0060\u00af\u02c6\u02c7\u02d8-\u02dd\u0300-\u036f]+\s*$/);
+  if (!m) return;
+  const tail = m.index > 0 ? last.splitText(m.index) : last;
+  const acc = document.createElement("fx-acc");
+  acc.style.fontSize = "0";
+  tail.before(acc);
+  acc.append(tail);
+}
+
 // The mask cuts (descenderZones) the same way, five numbers per zone: its
 // sides and whether it carries a kept glyph's own box. The mask pass made
 // a cut's variants for this span (spread copies of the zone) before
@@ -562,6 +613,77 @@ function nextZoneInto(box, n, k, L, R, T, B, gL, gR) {
 // disabled the font-reload recovery this function exists for: pages measured
 // against a fallback face stayed mis-spaced.
 const famKey = (f) => f.split(",")[0].replace(/["']/g, "").trim();
+const seatKey = (family, px, css) => `${css || ""}|${(+px).toFixed(2)}|${family}`;
+
+/** Resolves in a later task. Not a timer: a hidden tab's are held back. */
+function nextTask() {
+  return new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => { port1.close(); resolve(); };
+    port2.postMessage(0);
+  });
+}
+
+// Pages whose text content and annotations are kept between passes: more than
+// PDF.js keeps rendered, and far short of a whole book.
+const PAGE_DATA_MAX = 32;
+
+/**
+ * The rects a pass judged from a capped canvas, per page, as fractions of the
+ * page box [x0, y0, x1, y1], so that a detail canvas retries the page only when
+ * it covers one of them. A rect already judged from detail pixels is not queued
+ * again (at 1x the detail canvas reads as coarse too, and the page was
+ * re-processed on every detail render), and its verdict is kept: a later retry
+ * that reads the rect from the base canvas must not undo it.
+ */
+export class InkRetryQueue {
+  #pages = new Map(); // pageNumber -> { pending: Map<key, box>, done: Map<key, verdict> }
+  #key(box, kind) {
+    return `${kind} ${box.map((v) => v.toFixed(3)).join(" ")}`;
+  }
+
+  /** A pass from a new cause starts over; a retry pass keeps the record. */
+  reset(page) {
+    this.#pages.delete(page);
+  }
+
+  clear() {
+    this.#pages.clear();
+  }
+
+  /** `sharp`: read from the detail canvas, otherwise from a capped base. */
+  note(page, box, sharp, kind = "ink", verdict = true) {
+    let entry = this.#pages.get(page);
+    if (!entry) this.#pages.set(page, (entry = { pending: new Map(), done: new Map() }));
+    const key = this.#key(box, kind);
+    if (sharp) {
+      entry.done.set(key, verdict);
+      entry.pending.delete(key);
+    } else if (!entry.done.has(key)) entry.pending.set(key, box);
+  }
+
+  /** The verdict detail pixels gave this rect, or undefined. */
+  judged(page, box, kind = "ink") {
+    return this.#pages.get(page)?.done.get(this.#key(box, kind));
+  }
+
+  /**
+   * Whether `area` covers a queued rect; those it covers leave the queue. Only
+   * note() marks one judged: a pass cancelled, or finding the detail canvas
+   * gone, queues it again.
+   */
+  take(page, area) {
+    const entry = this.#pages.get(page);
+    if (!entry) return false;
+    let found = false;
+    for (const [key, box] of entry.pending) {
+      if (box[0] < area[0] || box[1] < area[1] || box[2] > area[2] || box[3] > area[3]) continue;
+      entry.pending.delete(key);
+      found = true;
+    }
+    return found;
+  }
+}
 
 export class TypographyEngine {
   #app;
@@ -570,6 +692,7 @@ export class TypographyEngine {
   #pristine = new WeakMap(); // span -> { html, scaleX, fontFamily }
   #inkRuns = new WeakMap(); // span -> its colour runs, re-applied after a rewrite (wrapInk)
   #wordStart = new WeakMap(); // span -> running word index it was emphasized from
+  #edgeAccent = new WeakSet(); // spans whose last glyph is the next formula's accent (tuckAccent)
   #joinCtx = new WeakMap(); // span -> {head, tail} of a word split across spans
   #pending = new Map(); // pageNumber -> cancel flag holder
   #refsBoxes = null; // Map<pageNumber, Array<{x0,x1,y0,y1}>> — bibliography region
@@ -583,6 +706,9 @@ export class TypographyEngine {
   // remain the only path for those documents.
   #hints = null;
   #ascentCache = new Map(); // fontFamily -> browser ascent ratio (baseline align)
+  #hangCache = new Map(); // face|sign -> its ink where it hangs from the baseline, or null
+  #seatCache = new Map(); // face and size -> rendered baseline ratio (#seatFaces)
+  #seatProvisional = new Set(); // ...of those, measured before the face had loaded
   #spaceInkCache = new Map(); // famKey -> the embedded face PAINTS U+0020
   #measureCtx = null; // offscreen 2d context for ascent measurement
   #snapCtx = null; // offscreen willReadFrequently context for canvas pixel reads
@@ -594,7 +720,8 @@ export class TypographyEngine {
   #scanSeq = 0;
   #pageFonts = new Map(); // pageNumber -> Set<famKey> its processed spans were laid out in before the face had loaded
   #spaceInkProvisional = new Set(); // famKeys whose #spaceInkCache answer was probed before the face had loaded
-  #inkRetryPages = new Set(); // pages whose ink decisions used a capped-resolution canvas
+  #inkRetry = new InkRetryQueue(); // ink decisions that used a capped-resolution canvas
+  #pageData = new Map(); // pdfPage -> { text, annots } promises, least recently used first
   #batching = false; // document-wide setters record only; endBatch re-processes once
   #passSeq = 0; // bumped by every page pass as it starts
   #pageSeq = new Map(); // pageNumber -> #passSeq of its latest pass
@@ -675,8 +802,11 @@ export class TypographyEngine {
     this.#hints = null;
     this.#pageFonts.clear();
     this.#ruleGen++;
-    this.#inkRetryPages.clear();
+    this.#inkRetry.clear();
+    this.#pageData.clear();
     this.#ascentCache.clear();
+    this.#seatCache.clear();
+    this.#seatProvisional.clear();
     this.#spaceInkCache.clear();
     this.#spaceInkProvisional.clear();
     this.#pageSeq.clear();
@@ -711,12 +841,20 @@ export class TypographyEngine {
    * before. Nothing is ever treated as body text because a hint is missing.
    */
   setStructureHints(hints) {
+    const before = this.#hints;
     this.#hints = hints?.available ? hints : null;
     globalThis.__fxHints = this.#hints // test introspection
       ? { ...this.#hints.counts, pages: this.#hints.headings.size + this.#hints.captions.size }
       : null;
     if (!this.#enabled || !this.#hints || this.#batching) return Promise.resolve();
-    return this.#reprocessAll();
+    // The classifier reads hints only per page (anchorNear), so a page with no
+    // anchor cannot change. A document-wide hint consumer must widen this.
+    const anchored = (h, page) => !!h && (h.headings.has(page) || h.captions.has(page));
+    const pages = [];
+    this.#eachRenderedPage((pv) => {
+      if (anchored(this.#hints, pv.id) || anchored(before, pv.id)) pages.push(pv);
+    });
+    return this.#processPages(pages);
   }
 
   /** The article body starts here (Abstract heading). Cover pages and the
@@ -805,7 +943,7 @@ export class TypographyEngine {
    * request went out 12 s late and then took 8 ms) — the second pass came
    * as a freeze of its own, long after the switch — while
    * document.fonts.load() of a face took 5 ms. The fallback's metrics also
-   * stayed behind in #ascentCache (#baselineRatio's probe), which nothing
+   * stayed behind in the baseline probe's cache, which nothing then
    * re-measured, so every processed span's baseline was seated with the
    * fallback's ratio; with the face loaded first it is the face's own.
    */
@@ -832,14 +970,14 @@ export class TypographyEngine {
    * loaded.
    *
    * The first batch of a pass in a newly chosen face paid for that face's
-   * first use: the baseline probe (#baselineRatio) laid out text in it and
+   * first use: the baseline probe (#seatFaces) laid out text in it and
    * the space-ink probe (#spacePaintsInk) drew it on a canvas, 5-9 ms
-   * together, inside a batch that already runs 40-60 ms. Both answers are
-   * cached per family and computed here exactly as the batch would compute
-   * them, with the face loaded (probed before it loads they would be the
-   * fallback's, so nothing is probed then); the bold face, which the
-   * emphasis prefixes are set in, is laid out once as well. The batch finds
-   * the answers cached and the faces in use.
+   * together, inside a batch that already runs 40-60 ms. The space's answer is
+   * cached per family and computed here exactly as the batch would compute it
+   * (the baseline's is per size, a small layout once the face is in use), with
+   * the face loaded (probed before it loads they would be the fallback's, so
+   * nothing is probed then); the bold face, which the emphasis prefixes are set
+   * in, is laid out once as well.
    */
   #warmFace() {
     const stack = FONT_STACKS[this.#settings?.fontMode ?? "original"];
@@ -855,7 +993,7 @@ export class TypographyEngine {
               this.#faceWarm.delete(stack);
               return;
             }
-            this.#baselineRatio(stack);
+            this.#seatFaces([{ family: stack, px: 16 }]);
             this.#spacePaintsInk(stack);
             const probe = document.createElement("div");
             probe.style.cssText =
@@ -892,10 +1030,11 @@ export class TypographyEngine {
    *  for the pages set in them — a blanket refresh() on every `loadingdone`
    *  is O(pages²) as each newly scrolled-to page loads its own subsets, and
    *  it left long documents flashing native text for seconds. Falls back to a
-   *  full refresh when the affected faces are unknown. */
+   *  full refresh when the affected faces are unknown.
+   *  Resolves to the page views it picked, or null after a full refresh. */
   refreshFonts(families) {
-    if (!this.#enabled) return Promise.resolve();
-    if (!families?.length) return this.refresh();
+    if (!this.#enabled) return Promise.resolve([]);
+    if (!families?.length) return this.refresh().then(() => null);
     const keys = new Set(families.map((f) => famKey(f)));
     // A face that has only just loaded was probed against the FALLBACK, whose
     // space is blank — so the cached answer for it is a false negative. Drop it
@@ -920,20 +1059,34 @@ export class TypographyEngine {
         }
       }
     });
-    return this.#processPages(pages);
+    return this.#processPages(pages).then(() => pages);
   }
 
   /** Hook for `pagerendered` events with isDetailView set: a full-resolution
    *  DETAIL canvas just finished for this page. PDF.js caps large base
    *  canvases (outputScale can drop below 1), and at capped resolution the
    *  hidden-text / duplicate-overlap ink metrics are unreliable — such
-   *  decisions mark the page for one re-process here, now that sharp pixels
-   *  cover the visible area. Resolves true when a re-process ran. */
+   *  decisions queue their rects (InkRetryQueue), and the page is re-processed
+   *  here once sharp pixels cover one. Resolves true when a re-process ran. */
   onDetailRendered(pageView) {
-    if (!this.#enabled || !pageView || !this.#inkRetryPages.delete(pageView.id)) {
-      return Promise.resolve(false);
-    }
-    return this.#processPage(pageView).then(() => true);
+    const area = this.#enabled && pageView ? this.#detailArea(pageView) : null;
+    if (!area || !this.#inkRetry.take(pageView.id, area)) return Promise.resolve(false);
+    return this.#processPage(pageView, true).then(() => true);
+  }
+
+  /** The detail canvas's box as fractions of the page box, a px of slack as the
+   *  pass allows, or null when it is no sharper than the base canvas. */
+  #detailArea(pageView) {
+    const base = pageView.canvas, detail = pageView.detailView?.canvas;
+    const page = pageView.textLayer?.div?.getBoundingClientRect();
+    if (!base || !detail || !(page?.width > 0 && page.height > 0)) return null;
+    const b = base.getBoundingClientRect(), d = detail.getBoundingClientRect();
+    // The pass reads from the detail canvas only past this ratio.
+    if (!(d.width > 0 && b.width > 0 && detail.width / d.width > (base.width / b.width) * 1.2)) return null;
+    return [
+      (d.left - 1 - page.left) / page.width, (d.top - 1 - page.top) / page.height,
+      (d.right + 1 - page.left) / page.width, (d.bottom + 1 - page.top) / page.height,
+    ];
   }
 
   /** Resolves when all (re)processing it triggered has finished. */
@@ -993,6 +1146,7 @@ export class TypographyEngine {
       const spans = pv.textLayer?.div?.querySelectorAll("span[data-fx-done]");
       for (const span of spans ?? []) {
         if (this.#reapplyEmphasisSpan(span)) n++;
+        if (this.#edgeAccent.has(span)) tuckAccent(span);
         // PDF.js rebuilt the div, so a mixed span's colour wraps went with it
         // — re-applied whether or not there was emphasis to repair, and only
         // onto the same text.
@@ -1217,6 +1371,17 @@ export class TypographyEngine {
     return { near, far: far.map((f) => f.pv) };
   }
 
+  /** Whether the document's own face is registered under this name (PDF.js adds
+   *  one FontFace per embedded or substituted font). */
+  #hasFace(name) {
+    try {
+      for (const f of document.fonts) if (famKey(f.family) === name) return true;
+    } catch {
+      /* no font set to ask */
+    }
+    return false;
+  }
+
   /** Whether the faces a CSS font-family list names are loaded now, regular
    *  and bold — false when the browser cannot say (the conservative answer:
    *  the page is then re-processed when the face loads, as before). */
@@ -1264,6 +1429,30 @@ export class TypographyEngine {
   }
 
   /**
+   * A page's getTextContent / getAnnotations, asked of the worker once: PDF.js
+   * caches neither, and each call re-parsed the page on every pass. Keyed on
+   * the page proxy (replaced with its document); a failure is asked again.
+   * Nothing writes to the results, and annotations the reader adds live in
+   * annotationStorage, not in these.
+   *
+   * A kept answer still arrives in a task of its own, as the worker's did: given
+   * at once, the pass went from restoring the page to rebuilding it within the
+   * animation frame that started it (tasks of 36-43 ms became 48-60 ms).
+   */
+  #cachedPageData(page, key, make) {
+    let entry = this.#pageData.get(page);
+    if (entry) this.#pageData.delete(page); // re-inserted as the most recent
+    else entry = {};
+    this.#pageData.set(page, entry);
+    if (this.#pageData.size > PAGE_DATA_MAX) this.#pageData.delete(this.#pageData.keys().next().value);
+    if (entry[key]) return nextTask().then(() => entry[key] ?? this.#cachedPageData(page, key, make));
+    return (entry[key] = make().catch((err) => {
+      entry[key] = undefined;
+      throw err;
+    }));
+  }
+
+  /**
    * Pair every text-layer div with its getTextContent item, giving us the
    * item's fontName (the FontFace PDF.js registered for the canvas) and
    * height. Falls back to bare divs when the mapping is unavailable.
@@ -1272,10 +1461,20 @@ export class TypographyEngine {
     try {
       const divs = pageView.textLayer.highlighter?.textDivs;
       if (divs?.length) {
-        const content = await pageView.pdfPage.getTextContent({
-          includeMarkedContent: true,
-          disableNormalization: true,
-        });
+        const page = pageView.pdfPage;
+        const read = () => this.#cachedPageData(page, "text", () =>
+          page.getTextContent({
+            includeMarkedContent: true,
+            disableNormalization: true,
+          }));
+        const kept = !!this.#pageData.get(page)?.text;
+        let content = await read();
+        // PDF.js's idle cleanup drops its fonts, and one without a descriptor
+        // comes back under a new name: a kept read naming the old one is stale.
+        if (kept && content.items.some((it) => it.fontName && page.commonObjs && !page.commonObjs.has(it.fontName))) {
+          this.#pageData.delete(page);
+          content = await read();
+        }
         const strItems = content.items.filter((it) => it.str !== undefined);
         if (strItems.length === divs.length) {
           return strItems.map((item, i) => ({
@@ -1360,6 +1559,7 @@ export class TypographyEngine {
     // processed. They are margin furniture: excluded from classification
     // geometry entirely (they are already non-candidates via the no-Latin
     // filter, so they stay on the canvas as obstacles like page numbers).
+    let gutterNums = []; // (listing line numbers can be among them: see the end)
     {
       const gutterDivs = new Set();
       for (const sideTest of [
@@ -1397,8 +1597,23 @@ export class TypographyEngine {
           }
         }
       }
-      if (gutterDivs.size) items = items.filter((p) => !gutterDivs.has(p.div));
+      if (gutterDivs.size) { gutterNums = items.filter((p) => gutterDivs.has(p.div)); items = items.filter((p) => !gutterDivs.has(p.div)); }
     }
+    // A WATERMARK set on the slant lies across the columns, and read as text it
+    // joined them: the page was one region, a displayed equation's row took in
+    // the other column's line and lost its shape, and two of its words went
+    // bold (R73). Nothing on the slant is a line, a cell or a column. (A label
+    // set upright at a figure's side is square to the page and stays: the
+    // figure rules read it. The filter keeps both, "rotated".) A STAMP up the
+    // page's margin is no label: arXiv's starts level with some line of the
+    // page, a line it then joined — beside a first page's funding note it cut
+    // the note in two, and the lines at the cut were emphasised (R73, two
+    // public papers).
+    items = items.filter((p) => {
+      const t = p.item.transform, ax = Math.abs(t[0]), ay = Math.abs(t[1]);
+      if (ay > ax && (t[4] < vx0 + pageW * 0.07 || t[4] > vx0 + pageW * 0.93)) return false;
+      return Math.min(ax, ay) <= Math.max(ax, ay) * 0.05;
+    });
     // A CLIPPED PAGE'S TEXT. A figure that is a cropped page of another
     // document keeps that page's text in the text layer, clipped away on the
     // canvas: lines in a face of their own lying across the body's lines,
@@ -1669,6 +1884,33 @@ export class TypographyEngine {
     // and released its cells. The start needs a third of the body-size
     // baselines; the document's body height when known, the page's else.
     const bodyH = this.#bodyHeight || this.#dominantHeight(items);
+    // A BULLET's line set a word an item and justified: "• <Word> a <word>
+    // <word> <name>′," has four even gaps, each a stretched space, and three
+    // lowercase words. A row of cells is not led by a bullet, and its gaps are
+    // not all alike. (Gaps between words: a relation sign has its own on top.)
+    const justifiedBullet = (its) => {
+      const row = its.filter((p) => p.item?.transform && p.item.str.trim()).sort((p, q) => p.item.transform[4] - q.item.transform[4]);
+      if (row.length < 4 || !/^[•◦▪∗*·–-]$/.test(row[0].item.str.trim())) return false;
+      const gaps = [];
+      for (let k = 2; k < row.length; k++) {
+        const g = row[k].item.transform[4] - (row[k - 1].item.transform[4] + (row[k - 1].item.width ?? 0));
+        if (g > (row[k].item.height || 8) * 0.5 && [row[k], row[k - 1]].every((q) => /[A-Za-zÀ-ɏ]/.test(q.item.str))) gaps.push(g);
+      }
+      return gaps.length >= 3 && Math.max(...gaps) <= Math.min(...gaps) * 1.5 && Math.max(...gaps) <= (row[1].item.height || 8) * 6;
+    };
+    // A line of prose with few words, set a word an item and justified: a long
+    // identifier takes half of it, and its three even gaps read as a table's
+    // columns. From margin to margin, a function word in it, the gaps alike.
+    const justifiedLine = (its, left, right) => {
+      const row = its.filter((p) => p.item?.transform && p.item.str.trim()).sort((p, q) => p.item.transform[4] - q.item.transform[4]);
+      if (row.length < 4 || !row.some((p) => /^(?:the|of|and|or|to|in|is|are|for|with|by|as|on|at|from|that)$/.test(p.item.str.trim()))) return false;
+      const h = row[0].item.height || 8;
+      const end = (p) => p.item.transform[4] + (p.item.width ?? 0);
+      if (Math.abs(row[0].item.transform[4] - left) > h * 0.3 || Math.abs(end(row.at(-1)) - right) > h * 0.3) return false;
+      if (row.some((p) => !/[A-Za-zÀ-ɏ]/.test(p.item.str) || isBold(p))) return false;
+      const gaps = row.slice(1).map((p, k) => p.item.transform[4] - end(row[k]));
+      return Math.min(...gaps) > 0 && Math.max(...gaps) <= Math.min(...gaps) * 1.2 && Math.max(...gaps) <= h * 3;
+    };
     const dominantStart = (() => {
       if (!bodyH) return null;
       const rowsAt = new Map(), rows = new Set();
@@ -1802,6 +2044,9 @@ export class TypographyEngine {
           if (dominantStart != null && Math.abs(band[1] - dominantStart) <= 2 &&
               sorted.slice(i, ext + 1).every((r) => r.items.every((p) =>
                 p.item.transform[4] >= band[0] - 1 || (p.item.height || 0) <= bodyH * 0.92 || !/[A-Za-zÀ-ɏ]{2}/.test(p.item.str)))) continue;
+          // ...nor printed line numbers left of it beside a list set in from it.
+          if (dominantStart != null && band[0] <= dominantStart + 2 && sorted.slice(i, ext + 1).every((r) => r.items.every((p) =>
+                p.item.transform[4] >= band[0] - 1 || ((p.item.height || 0) <= bodyH * 0.8 && /^\s*(?:\d{1,4})?\s*$/.test(p.item.str))))) continue;
           if (withGap >= 3 && ext > bestLast) { bestLast = ext; bestBand = band; }
         }
         if (bestLast >= 0) {
@@ -1907,12 +2152,13 @@ export class TypographyEngine {
     // both columns, a public paper).
     const atBody = (h) => (h >= dominant * 0.9 && h <= dominant * 1.15) || (bodyH > 0 && h >= bodyH * 0.9 && h <= bodyH * 1.15);
     let gutterRows = 0;
+    const rightEdges = new Map(); // where the right column's lines start -> how many do
     for (const ln of lines) {
       if (!atBody(ln.h)) continue;
       for (let k = 1; k < ln.items.length; k++) {
         const a = ln.items[k - 1].item.transform[4] + (ln.items[k - 1].item.width ?? 0);
         const bx = ln.items[k].item.transform[4];
-        if (a < centerX && bx > centerX && bx - a > dominant * 1.4) { gutterRows++; break; }
+        if (a < centerX && bx > centerX && bx - a > dominant * 1.4) { gutterRows++; rightEdges.set(Math.round(bx), (rightEdges.get(Math.round(bx)) || 0) + 1); break; }
       }
     }
     // Enough paired baselines to be a column layout rather than one wide space
@@ -1977,6 +2223,24 @@ export class TypographyEngine {
     const unpaired = leftOnly >= 8 && rightStarts.length >= 8 && edgeCount >= rightStarts.length * 0.6 && bodyLines > 16 && bodyCross < bodyLines * 0.2;
     const twoColumn = fewCross || unpaired || (gutterRows >= 8 && bodyLines > 8 && gutterRows >= bodyLines * 0.4 && bodyCross < bodyLines * 0.2);
 
+    // An OVERFULL line of the left column runs its last glyphs over the centre
+    // and into the gutter. Its row is still two lines: the run up to it holds no
+    // cell gap, what crosses is a glyph or two, and the next item stands off it
+    // by a gutter, at the right column's edge or past it. Read as one full-width
+    // row, the equation beside it lost its shape and two of its words went bold
+    // (R73, a private paper). Returns the item the right column's line opens on.
+    const edgeRight = [...rightEdges].reduce((m, e) => (e[1] > m[1] ? e : m), [0, 0]);
+    const overfull = (ln) => {
+      if (edgeRight[1] < 8) return -1;
+      const its = ln.items;
+      for (let k = 1; k < its.length; k++) {
+        const pv = its[k - 1].item, a = pv.transform[4] + (pv.width ?? 0), bx = its[k].item.transform[4];
+        if (bx - a <= dominant * 1.4) continue;
+        const over = its.find((p) => p.item.transform[4] < centerX && p.item.transform[4] + (p.item.width ?? 0) > centerX);
+        return a > centerX && a <= edgeRight[0] + dominant && bx >= edgeRight[0] - 2 && !!over && (over.item.width ?? 0) <= dominant * 3 ? k : -1;
+      }
+      return -1;
+    };
     const left = [];
     const right = [];
     const full = [];
@@ -1993,6 +2257,12 @@ export class TypographyEngine {
         const x0 = p.item.transform[4];
         return x0 < centerX && x0 + (p.item.width ?? 0) > centerX;
       });
+      const cut = twoColumn && crosses ? overfull(ln) : -1;
+      if (cut > 0) {
+        left.push({ y: ln.y, h: ln.h, items: ln.items.slice(0, cut) });
+        right.push({ y: ln.y, h: ln.h, items: ln.items.slice(cut) });
+        continue;
+      }
       if (!twoColumn || crosses) {
         full.push({ y: ln.y, h: ln.h, items: ln.items });
         continue;
@@ -2313,7 +2583,19 @@ export class TypographyEngine {
           // are skipped whole here, and a 3-4-line dense caption that is spared
           // here is consumed by the caption pass's lead+absorption instead.
           const captionBodyMerged = b.rows.length >= 3 && lc >= b.rows.length * 4;
-          if (!captionBodyMerged) skipBlock(b, "blk-caption");
+          // ...and where the two differ in SIZE the caption ends with its own rows:
+          // a one-line caption a size under the body, no gap below it, took the
+          // paragraph and the list after it down a whole column (R73, a private
+          // paper).
+          const capH = Math.max(...b.rows[0].items.filter((q) => /[A-Za-z]{2}/.test(q.item.str)).map((q) => q.item.height || 0));
+          const bodySized = (r) => r.items.some((q) => /[A-Za-z]{2}/.test(q.item.str)) && r.items.every((q) => !/[A-Za-z]{2}/.test(q.item.str) || (q.item.height || 0) >= dominant * 0.98);
+          let bodyFrom = capH > 0 && capH <= dominant * 0.95
+            ? b.rows.findIndex((r, n) => n > 0 && lowerWords(r.items) >= 4 && bodySized(r))
+            : -1;
+          // (...from its first row, which may be short of plain words.)
+          while (bodyFrom > 1 && bodySized(b.rows[bodyFrom - 1])) bodyFrom--;
+          if (bodyFrom > 0) { const mine = new Set(b.rows.slice(0, bodyFrom)); skipBlockExcept(b, "blk-caption", (r) => !mine.has(r)); }
+          else if (!captionBodyMerged) skipBlock(b, "blk-caption");
           continue;
         }
         // Pseudocode listing (always skipped, even with prose-looking operands).
@@ -2343,7 +2625,9 @@ export class TypographyEngine {
         // statement and the open questions after it — was skipped whole as
         // boilerplate on its thirty-seventh page (a public paper).
         if ((!pageNumber || pageNumber <= 2) && b.rows.length <= 10 &&
-            /[A-Za-z]\s*→\s*[A-Za-z]/.test(btext) && (btext.match(/;/g) || []).length >= 2) { skipBlock(b, "blk-ccs"); continue; }
+            /[A-Za-z]\s*→\s*[A-Za-z]/.test(btext) && ((btext.match(/;/g) || []).length >= 2 ||
+              // (one semicolon, where the block OPENS on the concept and its arrow — R73)
+              (b.rows.length <= 4 && /;/.test(btext) && /^(?:CCS concepts:?)?[•·\s]*[A-Z][A-Za-z\s-]{3,60}→\s*[A-Z]/i.test(btext)))) { skipBlock(b, "blk-ccs"); continue; }
         // Footnotes: a smaller-than-body block in the page's bottom band that
         // OPENS with a footnote marker — a symbol (•†‡§¶*) or a superscript
         // numeral (a tiny leading item). A plain smaller-than-body cut would
@@ -2380,7 +2664,9 @@ export class TypographyEngine {
         const fn0 = b.rows[0]?.items[0]?.item;
         const inRefs = !!refsHere && !!fn0?.transform && refsHere.some(
           (bx) => fn0.transform[5] >= bx.y0 && fn0.transform[5] <= bx.y1 && fn0.transform[4] >= bx.x0 - 2 && fn0.transform[4] <= bx.x1 + 2);
-        const markerless = lc >= 4 && lowest && bodyAbove && !inRefs && cells < 3;
+        // (Nor a passage quoted in a box at the column's foot, set small: it
+        // opens on its quotation mark, R73, a public paper.)
+        const markerless = lc >= 4 && lowest && bodyAbove && !inRefs && cells < 3 && !/^["“„«]/.test(b.lead);
         // ...or a NUMBER set on the line at the notes' own size ("18. Theano
         // is …", a journal's footnote style): no superscript to find, and a
         // note quoting two URLs has cells enough to fail the markerless test —
@@ -2402,7 +2688,9 @@ export class TypographyEngine {
         if (globalThis.__fxDebug && globalThis.__fxTitleProbe && b.items.some((p) => p.item.str.includes(globalThis.__fxTitleProbe))) {
           (globalThis.__fxCapTrace ??= []).push({ why: "footnote?", lead: b.lead.slice(0, 30), rows: b.rows.length, h: +b.h.toFixed(2), dominant, foot: +((b.yBot - vy0) / pageH).toFixed(2), lc, cells, lowest, bodyAbove, inRefs, supMark: !!supMark, markerless, numMark, sideMark });
         }
-        if (b.h < dominant * 0.92 && b.yBot - vy0 < pageH * 0.3 &&
+        // (A note with its raised mark may stand higher: a figure under it, at
+        // the column's foot, R73, a private paper.)
+        if (b.h < dominant * 0.92 && b.yBot - vy0 < pageH * ((sideMark || (supMark && /^\d{1,2}$/.test(fnLead.item.str.trim()))) && b.rows.length <= 3 && lowest && bodyAbove ? 0.5 : 0.3) &&
             (/^[•†‡§¶*∗⁎]/.test(b.lead) || supMark || markerless || numMark || sideMark)) {
           // ...sparing its BODY-SIZE rows. `b.h` is an average over the
           // rows, so a body paragraph's lines dense with inline mathematics
@@ -2436,12 +2724,43 @@ export class TypographyEngine {
         // seven cell rows in ten (the second run's diff, a private paper).
         const proseLined = fullProseRows >= Math.max(2, Math.ceil(bodyRows.length * 0.2)) && cellRows <= bodyRows.length * 0.5;
         if (globalThis.__fxDebug && (cells >= 3 || (spc >= 0.5 && cells >= 2))) (globalThis.__fxBlkStats ??= []).push({ lead: b.lead.slice(0, 48), rows: b.rows.length, proseRows, cells, cellRows, fullProseRows, spc: +spc.toFixed(2), lc, table: !proseDense && repeated && !proseLined });
-        if ((cells >= 3 || (spc >= 0.5 && cells >= 2)) && !proseDense && repeated && !proseLined) {
+        // (Nor a definition or a theorem: its italic set wide between formulas
+        // leaves a cell's gap at every word. Italic words, and every row but the
+        // last from margin to margin — R73, a private paper.)
+        const words = b.items.filter((p) => /[a-zà-ÿ]{3,}/.test(p.item.str) && !isSpecial(p));
+        const statement = lc >= 6 && words.length > 0 && b.items.some((p) => isMath(p) || (isSpecial(p) && !/[A-Za-z]{3}/.test(p.item.str))) && words.filter((p) => isItalic(p)).length >= words.length * 0.55 && (() => {
+          const full = b.rows.filter((r) => r.items.some((p) => (p.item.height || 0) >= b.h * 0.9)).slice(0, -1);
+          return full.length > 0 && full.every((r) => {
+            const its = r.items.filter((p) => p.item.str.trim());
+            return Math.min(...its.map((p) => p.item.transform[4])) <= regX0 + b.h && Math.max(...its.map((p) => p.item.transform[4] + (p.item.width ?? 0))) >= regX1 - b.h;
+          });
+        })();
+        if ((cells >= 3 || (spc >= 0.5 && cells >= 2)) && !proseDense && repeated && !proseLined && !statement && !b.rows.some((r) => justifiedBullet(r.items))) {
           skipBlockSparing(b, "blk-table"); continue;
         }
         // Heading: short, not a sentence, label- / bold- / large-led.
-        if (b.rows.length <= 2 && lc <= 3 &&
-            (HEAD_LEAD.test(b.lead) || b.leadBold || b.h > dominant * 1.15)) { skipBlock(b, "blk-heading"); continue; }
+        // (A bold run-in lead and one short sentence after it, "<Lead>. We
+        // <verb> the following <noun>:", is a paragraph of one line: the lead
+        // is the line pass's to keep, the sentence is prose — R73, a private paper.)
+        const leadPlus = b.leadBold && b.rows.length <= 2 && (() => {
+          const bi = b.items.filter((p) => p.item.str.trim());
+          const k = bi.findIndex((p) => !isBold(p));
+          return k > 0 && /[.:]$/.test(bi[k - 1].item.str.trim()) && bi.slice(k).every((p) => !isBold(p)) &&
+            /^(?:We|This|These|Our|It|They|There|In|The)\s[^]*\s[a-z]{2,}\s[^]*[.:]$/.test(bi.slice(k).map((p) => p.item.str).join(" ").trim());
+        })();
+        // (Nor a section's one-line opening sentence, a name in another face in it —
+        // alone, or under its heading.)
+        const opening = (its) => {
+          const bi = its.filter((p) => p.item.str.trim());
+          if (!bi.length || lowerWords(bi) < 2) return false;
+          const t = bi.map((p) => p.item.str).join(" ").trim();
+          return /^(?:We|This|These|Our|Here|In this)\s[^]*\s[a-z]{2,}[^]*[a-z]\.$/.test(t) && !isBold(bi[0]) && !isBold(bi.at(-1)) && !isItalic(bi[0]);
+        };
+        if (b.rows.length <= 2 && lc <= 3 && !leadPlus &&
+            (HEAD_LEAD.test(b.lead) || b.leadBold || b.h > dominant * 1.15)) {
+          skipBlockExcept(b, "blk-heading", (r) => r === b.rows.at(-1) && opening(r.items));
+          continue;
+        }
         // Figure label / displayed equation: almost no prose, with a non-body
         // face, an off-body size, just a few glyphs, or symbol-dense text (a
         // displayed formula like "(regReq/authReq)·(¬(deregReq/deregAcpt))*"
@@ -2768,6 +3087,10 @@ export class TypographyEngine {
             const t = p.item.str.trim();
             if (!t || t.length < 2 || !/[A-Za-zÀ-ɏ]/.test(t) || isMath(p) || isSpecial(p)) symbolish++;
           }
+          // (Nor is a line that goes on in six words or more after an inline
+          // formula, "q(z|x). Examples: <Name>, <Name>, …": capitalised, they
+          // are no prose words, and eight glyphs outnumbered their one item.)
+          if (r.items.some((p) => !isMath(p) && !isSpecial(p) && (p.item.str.match(/[A-Za-zÀ-ɏ]{4,}/g) ?? []).length >= 6)) continue;
           const ratio = symbolish / r.items.length;
           // The word-length veto exists to keep a SENTENCE that merely ends in
           // a parenthesised number from reading as an equation, and it does
@@ -3175,7 +3498,12 @@ export class TypographyEngine {
             // moves the pitch (R63, a public USENIX paper's last line).
             if ((ordered[j].h || 0) < hBound * 0.75) continue;
             const h = Math.max(ordered[j].h || 0, 8);
-            if (topY - ordered[j].y > h * 1.7) break; // leading gap — figure begins
+            // (...but not where a list opens a gap below its lead-in: "(i)" and
+            // its item's first line, in the body's face and size and out to
+            // the measure, stood over a figure and was swept as its label — R73.)
+            const listLine = topY - ordered[j].y <= h * 2.4 && /^\(?(?:[ivx]{1,4}|[a-z]|\d{1,2})[.)]$/.test(inCol[0].item.str.trim()) &&
+              lowerWords(inCol) >= 4 && lineX(inCol)[1] >= lineX(inColOf(ordered[boundIdx]))[0] + Math.min(colW, measureW || colW) * 0.9 && (ordered[j].h || 0) >= dominant * 0.95;
+            if (topY - ordered[j].y > h * 1.7 && !listLine) break; // leading gap — figure begins
             if (lowerWords(inCol) < 2) {
               // A paragraph's one-word last line under the bound, at its
               // pitch: the paragraph's when it opens lowercase or the line
@@ -3483,7 +3811,10 @@ export class TypographyEngine {
         return false;
       }
       if (caps < 2) return false;
-      if (band.some((p) => isBold(p) || isItalic(p) || isSpecial(p))) return no("face");
+      // (All of it in italics is a heading's face too — the subheads of a two-column
+      // paper, R73 — if the text under it is not in italics as well.)
+      const italicT = band.every((p) => isItalic(p) || !/[A-Za-z]/.test(p.item.str));
+      if (band.some((p) => isBold(p) || (isItalic(p) && !italicT) || isSpecial(p))) return no("face");
       // A row of capitalised cells is a table's (the line-cells rules below).
       if (maxCells([{ items: band }]) >= 2) return no("cells");
       const measureT = bandMeasure(bx0, bx1);
@@ -3502,6 +3833,7 @@ export class TypographyEngine {
       const gapAbove = prevY == null ? Infinity : prevY - Math.max(...band.map((p) => p.item.transform[5]));
       if (prevT && !/[.:!?]$/.test(prevT) && prevT.split(" ").length > 3 && gapAbove < hT * 1.6) return no("prev");
       const nextT = inCol(i + 1).map((p) => p.item.str).join(" ").trim();
+      if (italicT && (!nextT || inCol(i + 1).some((p) => isItalic(p)) || inCol(i - 1).some((p) => isItalic(p)))) return no("italic text");
       return /^[a-z]/.test(nextT) ? no("next") : true;
     };
     // Styled (often UNDERLINED) italic run-in lead: "Establishing
@@ -3513,6 +3845,7 @@ export class TypographyEngine {
     // lines); ordinary inline italic emphasis stays processed. Short UPRIGHT
     // entity names inside the italics ("… between UE and gNB under MA+:") may
     // interleave; a longer roman word ends the run (ordinary body follows).
+    const VERB_BE = /\s(?:is|are|was|were|has|have|had|can|cannot|may|must|will|would|should|does|do|we|there)\s/; // a sentence's, not a heading's
     const skipItalicLead = (ln, its, a, bx0, bx1) => {
       const runDivs = [];
       let ended = false;
@@ -3577,15 +3910,50 @@ export class TypographyEngine {
         italWords.every((w) => /^[A-ZÀ-Ý0-9]/.test(w)) && !/[.,;:]$/.test(italText) &&
         italDivs.every((p) => its.includes(p)) && !!afterItal && /^[A-ZÀ-Ý][a-zà-ÿ]/.test(afterItal.item.str.trim()) &&
         opensParagraph(ln, its[a], bx0, bx1);
+      const wholeLineHead = () => {
+        if (isSpecial(its[a]) || !/^[A-ZÀ-Ý]/.test(its[a].item.str.trim())) return false;
+        // An italic heading that takes its whole line, the paragraph's roman
+        // text starting under it — or wraps, its last words and period
+        // opening the next line before the roman text (R73, two private
+        // papers). It opens a paragraph by its indent, a gap or a short line
+        // above, never by a sentence's end alone, and nothing italic runs on
+        // above it: a theorem's statement and a quotation do.
+        const bandOf = (l) => l.items.filter((p) => p.item.transform[4] >= bx0 && p.item.transform[4] < bx1 && p.item.str.trim())
+          .sort((p, q) => p.item.transform[4] - q.item.transform[4]);
+        const at = lines.indexOf(ln);
+        const h = its[a].item.height || 8;
+        const row = bandOf(ln);
+        let under = null, over = null;
+        for (let m = at + 1; m < lines.length && !under; m++) { if (ln.y - lines[m].y > h * 1.7) break; const b2 = bandOf(lines[m]); if (b2.length) under = b2; }
+        for (let m = at - 1; m >= 0 && !over; m--) { if (lines[m].y - ln.y > h * 1.7) break; const b2 = bandOf(lines[m]); if (b2.length) over = b2; }
+        const words = (d) => d.map((p) => p.item.str).join(" ").replace(/\s+/g, " ").trim();
+        const roman = (p) => !isItalic(p) && !isBold(p) && !isSpecial(p) && /[A-Za-zÀ-ɏ]{2}/.test(p.item.str);
+        const indented = its[a].item.transform[4] > Math.max(bx0, bandLeft(bx0, bx1)) + h * 0.6;
+        if (row[0] === its[a] && row.every((p) => isItalic(p) || !/[A-Za-zÀ-ɏ]{2}/.test(p.item.str)) && under &&
+            !(over && over.some((p) => isItalic(p) && !skip.has(p.div))) && (indented || !over)) {
+          const wrap = [];
+          if (!/\.$/.test(words(row))) for (const p of under) { if (!isItalic(p)) break; wrap.push(p); if (/\.$/.test(p.item.str.trim())) break; }
+          const all = [...row, ...wrap], text = words(all);
+          const next = under.slice(wrap.length);
+          if (/[A-Za-zà-ÿ)]\.$/.test(text) && !/[.?!]\s+[A-Z]/.test(text) && text.split(" ").length <= 16 && !ABBREVIATION.test(text) &&
+              !VERB_BE.test(text) && next.length && roman(next[0]) && /^[A-ZÀ-Ý]/.test(next[0].item.str.trim())) {
+            for (const p of all) { skip.add(p.div); protect.add(p.div); dbg(p.div, "runin-ital"); }
+            return true;
+          }
+        }
+        return false;
+      };
       // A colon-ended run that OPENS LOWERCASE is a sentence's end, not a
       // lead-in: an italic lemma statement's last lines ("… there exists a
       // PPT reduction B satisfying:", "… are incompat- / ible:") before
       // their display were kept as a run-in on three papers (R63). A lead
       // in opens with a capital or a label.
-      if (ended && runDivs.length && (colonNext || /:\s*$/.test(runDivs.at(-1).item.str.trim())) && !/^[a-zà-ÿ]/.test(runDivs[0].item.str.trim())) {
+      if (ended && runDivs.length && (colonNext || /:\s*$/.test(runDivs.at(-1).item.str.trim())) && !/^[a-zà-ÿ](?!\)\s*[A-ZÀ-Ý])/.test(runDivs[0].item.str.trim())) { // ("a) <Capital>…:" is IEEE's \paragraph)
         for (const p of runDivs) { skip.add(p.div); protect.add(p.div); dbg(p.div, "runin-ital"); }
       } else if (periodHead || titleRun) {
         for (const p of italDivs) { skip.add(p.div); protect.add(p.div); dbg(p.div, "runin-ital"); }
+      } else if (wholeLineHead()) {
+        /* kept there */
       } else {
         // A theorem environment's lead — "Proof.", "Remark.", "Proof of the
         // claim." — by its WORD, where the shapes above miss it: the run
@@ -3703,9 +4071,15 @@ export class TypographyEngine {
     const skipHeadingWrap = (ln, head, bx0, bx1) => {
       const last = head.at(-1);
       if (!last) return;
-      const next = lines[lines.indexOf(ln) + 1];
-      if (!next) return;
-      const nextBand = next.items.filter((q) => q.item.transform[4] >= bx0 && q.item.transform[4] < bx1);
+      // The next line of THIS column: the rows between belong to the other one
+      // (a displayed equation beside the heading put three there, and the
+      // heading's second line was emphasised — R73, a public paper).
+      let next = null, nextBand = [];
+      for (let m = lines.indexOf(ln) + 1; m < lines.length && !nextBand.length; m++) {
+        if (ln.y - lines[m].y > (last.item.height || 8) * 1.7) break;
+        next = lines[m];
+        nextBand = next.items.filter((q) => q.item.transform[4] >= bx0 && q.item.transform[4] < bx1 && q.item.str.trim());
+      }
       if (!nextBand.length) return;
       // Both shapes: the heading must be the WHOLE line (a run-in heading
       // shares its line with body text, whose hyphen says nothing about the
@@ -4107,21 +4481,8 @@ export class TypographyEngine {
         } else if (!paraTail && titleCaseHead(ln, band, bx0, bx1)) {
           // A Title-Case line with no label to vouch for it (titleCaseHead).
           for (const p of band) { skip.add(p.div); dbg(p.div, "line-head"); }
-        } else if ((() => {
-          // (Not a BULLET's line set a word an item and justified: "• <Word> a
-          // <word> <word> <name>′," has four even gaps, each a stretched space,
-          // and three lowercase words. A row of cells is not led by a bullet,
-          // and its gaps are not all alike.)
-          const row = band.filter((p) => p.item.str.trim()).sort((p, q) => p.item.transform[4] - q.item.transform[4]);
-          if (row.length < 4 || !/^[•◦▪∗*·–-]$/.test(row[0].item.str.trim())) return false;
-          const gaps = [];
-          for (let k = 2; k < row.length; k++) {
-            const g = row[k].item.transform[4] - (row[k - 1].item.transform[4] + (row[k - 1].item.width ?? 0));
-            if (g > (row[k].item.height || 8) * 0.5) gaps.push(g);
-          }
-          return gaps.length >= 3 && Math.max(...gaps) <= Math.min(...gaps) * 1.5 && Math.max(...gaps) <= (lead.item.height || 8) * 6;
-        })()) {
-          /* a list item's justified line: prose, left to the candidate filter */
+        } else if (justifiedBullet(band) || justifiedLine(band, bandLeft(bx0, bx1), bandMeasure(bx0, bx1))) {
+          /* a justified line: prose, left to the candidate filter */
         } else if (maxCells([{ items: band }]) >= 4 && lowerWords(band) < 4) {
           // A table row that block grouping merged into a text block: several
           // wide column gaps on one baseline. Running prose is spared (a
@@ -4209,6 +4570,15 @@ export class TypographyEngine {
           // it is processed normally. A paragraph whose first sentence is
           // genuinely short loses emphasis on ≤5 words — harmless — and
           // non-indented (justified) lines never enter this branch.
+          // ...nor is one with a finite verb or a pronoun in it a heading at
+          // all: "<Name> supports <three words>." under a heading is the
+          // paragraph's own first sentence, and stood plain before the rest (R73).
+          // (A question is a heading's shape, verb or not: "How it works.")
+          const VERBAL = /\s(?:is|are|was|were|has|have|had|can|cannot|could|may|might|must|will|would|should|does|do|did|we|it|they|there|supports?|uses?|provides?|requires?|allows?|contains?|includes?|consists?|relies|offers?|follows?|depends?|enables?|remains?|implements?)\s/;
+          // (Nor is a sentence about a float, whatever its verb: "Figure 4
+          // compares the two.", "Table 2 lists them.")
+          const FLOAT_SAYS = /^\s*(?:Figures?|Figs?\.|Tables?|Algorithms?|Listings?|Sections?|Appendix)\s+[A-Z]?[\d.]+(?:\([a-z]\))?\s+[a-zà-ÿ]{3}/;
+          const isSentence = (t) => FLOAT_SAYS.test(t) || VERBAL.test(t) && !/^\s*(?:How|Why|What|When|Where|Whether|Which|Who)\b/.test(t);
           const runDivs = [];
           let words = 0;
           let closed = false;
@@ -4221,8 +4591,12 @@ export class TypographyEngine {
             // (Words only: a citation closing a sentence at a line's start, "… et al., 2019)" before its period, is no lead.)
             if (runDivs.length && /^\.(?:\s|$)/.test(t) && /^[A-Z][A-Za-zÀ-ɏ\s-]+$/.test(runDivs.map((p) => p.item.str).join(" ").trim())) { closed = true; break; }
             words += t ? t.split(/\s+/).length : 0;
-            if (words > 5) break;
-            runDivs.push(its[j]);
+            // (Eight, where it runs around a name in another face: "Effectiveness
+            // of <NAME> across Attacker Setups." beside its shorter siblings.)
+            if (words > (runDivs.length === 2 && /^[A-Z][a-z]+ (?:of|for|with|on)$/.test(runDivs[0].item.str.trim()) && runDivs[1].item.fontName !== runDivs[0].item.fontName ? 8
+              // (...or behind its label, "Q3" before six words of a title in italics.)
+              : runDivs.length >= 1 && /^[A-Z]\d{1,2}$/.test(runDivs[0].item.str.trim()) && isItalic(its[j]) ? 10 : 5)) break;
+            if (t) runDivs.push(its[j]);
             // ...a sentence's period, not an abbreviation's: "Similarly, Le
             // et al." opened three paragraphs and was kept as their heading.
             if (/[.]\s*$/.test(t) && !/(?:^|\s)(?:al|etc|cf|vs|e\.g|i\.e|Fig|Eq|Sec|No|Dr|St)\.$/i.test(t)) closed = true;
@@ -4234,18 +4608,22 @@ export class TypographyEngine {
           // period: "<Three words>, i" + "." is the "i." of an abbreviation
           // set a letter an item, three plain words of a paragraph kept.)
           if (closed && (/,/.test(runDivs.map((p) => p.item.str).join(" ")) || /(?:^|[\s,])[a-z]\s*\.?\s*$/.test(runDivs.map((p) => p.item.str).join(" ").trim().replace(/\s*\.$/, "")))) closed = false;
+          if (closed && isSentence(runDivs.map((p) => p.item.str).join(" "))) closed = false;
+          // (Nor is a reference closing the sentence of the line above: "Section 4.4.2.")
+          if (closed && /^(?:Figures?|Figs?\.|Tables?|Algorithms?|Listings?|Sections?|Sec\.|Appendix|Equations?|Eqs?\.)\s+[A-Z]?[\d.]+$/.test(runDivs.map((p) => p.item.str).join(" ").trim())) closed = false;
           // (More PROSE: a proof's short last sentence before its end mark,
           // "<Two words> (N). □", is followed by no word.)
           const proseAfter = runDivs.length > 0 && band.some((p) => p.item.transform[4] > runDivs.at(-1).item.transform[4] && /[A-Za-zÀ-ɏ]{2}/.test(p.item.str));
           if (closed && runDivs.length && runDivs.at(-1) !== band.at(-1) && proseAfter && !contAbove) {
             for (const p of runDivs) { skip.add(p.div); protect.add(p.div); dbg(p.div, "runin-short"); }
-          }          // The same lead in ONE text item with its sentence ("<Short Phrase>.
+          }
+          // The same lead in ONE text item with its sentence ("<Short Phrase>.
           // To further …", a single item): the span is processed whole, so
           // the lead cannot be kept — its words are left without emphasis
           // instead, like its siblings that are items of their own.
           if (!closed && !runDivs.length && !contAbove) {
             const m = /^(\s*[A-Z][^\s.]*(?:\s+[^\s.]+){0,4}\.)\s+[A-Z(]/.exec(lead.item.str);
-            if (m && !/(?:^|\s)(?:al|etc|cf|vs|e\.g|i\.e|Fig|Eq|Sec|No|Dr|St)\.$/i.test(m[1])) leadIn.set(lead.div, m[1].length);
+            if (m && !isSentence(m[1]) && !/(?:^|\s)(?:al|etc|cf|vs|e\.g|i\.e|Fig|Eq|Sec|No|Dr|St)\.$/i.test(m[1])) leadIn.set(lead.div, m[1].length);
           }
         }
       }
@@ -5036,6 +5414,20 @@ export class TypographyEngine {
         const words = band.filter((p) => !isMath(p) && !isSpecial(p) && !isBold(p) && /[a-zà-ÿ]{2}/.test(p.item.str));
         if (!words.length || !words.some((p) => skip.has(p.div))) continue;
         if (words.some((p) => skip.has(p.div) && !TAIL_RELEASE.has(blockWhy.get(p.div)))) continue;
+        // One word of text between two displays ("Therefore:", or "have," as a
+        // sentence's end): at the column's edge, in the body's size, alone on
+        // its line, mathematics right under it.
+        // (But for a tall sign of the display below, grouped onto the line.)
+        if (words.length === 1 && band[0] === words[0] && band.every((p) => p === words[0] || !/[A-Za-zÀ-ɏ]{2}/.test(p.item.str)) &&
+            blockWhy.get(band[0].div) === "blk-figlabel" && /^[A-Za-zÀ-ɏ]{4,}[,:]$/.test(band[0].item.str.trim()) && !isItalic(band[0])) {
+          const h = band[0].item.height || 8;
+          const under = lines.filter((l) => l.y < ln.y - h * 0.3 && ln.y - l.y <= h * 2.6).flatMap((l) => l.items.filter((p) => p.item?.transform && p.item.str.trim() && p.item.transform[4] >= bx0 && p.item.transform[4] < bx1));
+          if (bodyH > 0 && Math.abs(h - bodyH) < bodyH * 0.03 && Math.abs(band[0].item.transform[4] - Math.max(bx0, bandLeft(bx0, bx1))) < h * 0.3 &&
+              under.length >= 3 && !under.some((p) => !isMath(p) && !isSpecial(p) && (p.item.str.match(/[A-Za-zÀ-ɏ]{3,}/g) ?? []).some((w) => !MATH_OP.test(w)))) {
+            for (const p of words) { skip.delete(p.div); protect.delete(p.div); blockWhy.delete(p.div); if (globalThis.__fxDebug) delete p.div.dataset.fxWhy; }
+            continue;
+          }
+        }
         const lowers = words.flatMap((p) => p.item.str.trim().split(/\s+/)).filter((w) => /^[a-zà-ÿ]{2,}[.,;:]?$/.test(w)).length; // "as follows:" is two
         const anyWords = words.flatMap((p) => p.item.str.trim().split(/\s+/)).filter((w) => /^[A-Za-zÀ-ɏ][a-zà-ÿ]{2,}[.,;:]?$/.test(w)).length;
         if (lowers < 1 && anyWords < 2) continue;
@@ -5260,6 +5652,27 @@ export class TypographyEngine {
       if (numbers(lines[k - 1]) + numbers(lines[k + 1]) < 3 || /[.:,;]\s*$/.test(open.at(-1).item.str.trim())) continue;
       for (const p of open) { skip.add(p.div); dbg(p.div, "table-label"); }
     }
+    // A small line that is one of a STACK whose other lines are kept: the first
+    // line of a figure's legend, a label's first line over its second, in the
+    // same face and size, a line pitch away, starting or centred at the same x
+    // (R73, two public papers). A few words, under the body's size: prose set
+    // small runs longer, and its neighbours are open like itself.
+    if (dominant > 0) {
+      const STACKED = new Set(["table-aligned", "table-region", "table-label", "row-numeric", "line-cells", "line-cells-wide", "fig-body", "blk-figlabel"]);
+      const small = items.filter((p) => p.item?.transform && p.item.str.trim() && (p.item.height || 0) < dominant * 0.92 && /[A-Za-zÀ-ɏ]{2}/.test(p.item.str));
+      const kept = small.filter((p) => skip.has(p.div) && STACKED.has(blockWhy.get(p.div)));
+      for (const p of small) {
+        const h = p.item.height, [x, y] = [p.item.transform[4], p.item.transform[5]], w = p.item.width ?? 0;
+        if (skip.has(p.div) || p.item.str.trim().split(/\s+/).length > 6 || /[.:;,]\s*$/.test(p.item.str)) continue;
+        // Alone on its row, but for what stands a column away.
+        if (items.some((q) => q !== p && q.item?.transform && q.item.str.trim() && Math.abs(q.item.transform[5] - y) < h * 0.5 &&
+          q.item.transform[4] < x + w + h * 1.2 && q.item.transform[4] + (q.item.width ?? 0) > x - h * 1.2)) continue;
+        const mate = kept.some((q) => q.item.fontName === p.item.fontName && Math.abs((q.item.height || 0) - h) < h * 0.03 &&
+          Math.abs(q.item.transform[5] - y) > h * 0.8 && Math.abs(q.item.transform[5] - y) < h * 1.5 &&
+          (Math.abs(q.item.transform[4] - x) < h * 0.2 || Math.abs(q.item.transform[4] + (q.item.width ?? 0) / 2 - x - w / 2) < h * 0.2));
+        if (mate) { skip.add(p.div); dbg(p.div, "table-label"); }
+      }
+    }
     // A display's last row, "where μ = W h + b": one connective and then
     // mathematics, set in from the column's edge under a row of the display
     // (a public paper, ICLR layout — "where" emphasised on the last row of
@@ -5351,8 +5764,44 @@ export class TypographyEngine {
         const firstText = lineText(first.band);
         const announced = marker || /^(?:[•†‡§¶*∗⁎]|\d{1,3}\.?\s|Copyright\b|©)/.test(firstText);
         const skipAbove = above.ln.y - first.ln.y > Math.max(above.h, first.h) * 1.45;
-        if (!announced && (!skipAbove || tailWords < 4)) continue; // unannounced: prose, under a skip
+        if (!announced && (!skipAbove || tailWords < 4 || /^["“„«]/.test(firstText))) continue; // unannounced: prose, under a skip
         for (const c of tail) for (const p of c.band) if (!skip.has(p.div)) { skip.add(p.div); dbg(p.div, "blk-footnote"); }
+      }
+      // A line of a table's NOTE left between lines of it that were kept: the
+      // small line right under one the table rules took, at its left edge and
+      // size, stays with it. One line of a note emphasised and the next plain
+      // is neither prose nor note (R73, a public paper and a private one).
+      const ROW_WHY = /^(?:blk-table|table-aligned|table-note)$/;
+      const small = [];
+      for (const ln of lines) {
+        const its = ln.items.filter((p) => p.item?.transform && p.item.str.trim());
+        for (const [bx0, bx1] of sides) {
+          const band = its.filter((p) => p.item.transform[4] >= bx0 && p.item.transform[4] < bx1);
+          if (!band.length) continue;
+          const wide = band.reduce((a, b) => ((b.item.width || 0) > (a.item.width || 0) ? b : a));
+          small.push({ y: ln.y, band, wide, h: wide.item.height || 0, x: Math.min(...band.map((p) => p.item.transform[4])), side: bx0 });
+        }
+      }
+      small.sort((a, b) => b.y - a.y);
+      for (let k = 1; k < small.length; k++) {
+        const c = small[k];
+        if (!(c.h > 0) || c.h > Math.max(dominant, bodyH || 0) * 0.92 || skip.has(c.wide.div)) continue; // (a page of table is mostly set small)
+        const up = small.slice(0, k).reverse().find((o) => o.side === c.side && o.y - c.y > c.h * 0.5);
+        if (!up || up.y - c.y > c.h * 1.45 || Math.abs(up.h - c.h) > c.h * 0.05 || Math.abs(up.x - c.x) > c.h * 0.4) continue;
+        if (!skip.has(up.wide.div)) continue;
+        // The line above is itself the note: words, not a row of cells. Or the
+        // lines above and below are both kept, one of them with the table.
+        const kept = (o) => ROW_WHY.test(blockWhy.get(o.wide.div) || "");
+        // (Two such lines can follow each other, a two-word entry before a sentence.)
+        const next = (from) => {
+          const d = small.find((o) => o.side === from.side && from.y - o.y > from.h * 0.5);
+          return d && from.y - d.y <= c.h * 1.45 && Math.abs(d.h - c.h) <= c.h * 0.05 && Math.abs(d.x - c.x) <= c.h * 0.4 ? d : null;
+        };
+        let down = next(c);
+        if (down && !skip.has(down.wide.div) && kept(up)) down = next(down);
+        const between = !!down && skip.has(down.wide.div) && (kept(up) || kept(down));
+        if (!between && !(lowerWords(c.band) >= 3 && kept(up) && lowerWords(up.band) >= 2 && up.band.length <= 4)) continue;
+        for (const p of c.band) if (!skip.has(p.div)) { skip.add(p.div); dbg(p.div, "table-note"); }
       }
     }
     // A panel's sub-caption: "(d) <bold lead> baselines (with …)" set under a
@@ -5373,6 +5822,57 @@ export class TypographyEngine {
             if ((cur.height || 0) > bodyH * 0.92) break;
             if (!skip.has(row[m].div)) { skip.add(row[m].div); dbg(row[m].div, "sub-caption"); }
           }
+        }
+      }
+    }
+    // A listing by its LINE NUMBERS: three rows or more led by 1, 2, 3 at one
+    // x, set under the body's size, with next to no prose in them — and the
+    // row over the first, when it closes on a colon ("<Oracle> <name>(…):").
+    // Its keywords are roman words between kept symbols, and "if", "return"
+    // were emphasised (R73, a private paper). A manuscript's margin numbers
+    // stand beside body-sized prose.
+    if (dominant > 0) {
+      const sideOf = (x) => (twoColumn && x >= centerX ? 1 : 0);
+      const small = (its, most) => its.every((p) => (p.item.height || 0) < dominant * 0.95) && lowerWords(its) <= most;
+      const numbered = [...gutterNums, ...items].filter((p) => p.item?.transform && /^\d{1,3}$/.test(p.item.str.trim()));
+      for (const p0 of numbered) {
+        if (p0.item.str.trim() !== "1" || (p0.item.height || 0) >= dominant * 0.9) continue;
+        const x = p0.item.transform[4], side = sideOf(x);
+        const rowAt = (y, tol) => items.filter((p) => p.item?.transform && p.item.str.trim() && sideOf(p.item.transform[4]) === side && Math.abs(p.item.transform[5] - y) <= tol);
+        const h = p0.item.height;
+        const run = [p0];
+        for (let n = 2; ; n++) {
+          const prev = run.at(-1).item;
+          const q = numbered.find((p) => p.item.str.trim() === String(n) && Math.abs((p.item.transform[4] + (p.item.width ?? 0)) - (x + (p0.item.width ?? 0))) < 1.5 &&
+            prev.transform[5] - p.item.transform[5] > h * 0.8 && prev.transform[5] - p.item.transform[5] < h * 4.5);
+          if (!q) break;
+          run.push(q);
+        }
+        if (run.length < 3) continue;
+        const bodies = run.map((p) => rowAt(p.item.transform[5], h * 0.45).filter((q) => q !== p && q.item.transform[4] >= x));
+        if (!bodies.every((b) => b.length > 0 && small(b, 7)) || bodies.filter((b) => small(b, 4)).length < bodies.length * 0.75) continue;
+        const pitch = p0.item.transform[5] - run[1].item.transform[5];
+        const above = items.filter((p) => p.item?.transform && p.item.str.trim() && sideOf(p.item.transform[4]) === side && p.item.transform[5] - p0.item.transform[5] > h * 0.6 && p.item.transform[5] - p0.item.transform[5] < pitch * 1.4);
+        if (above.length && small(above, 4) && /:\s*$/.test(above.slice().sort((a, b) => a.item.transform[4] - b.item.transform[4]).at(-1).item.str)) bodies.push(above);
+        for (const b of bodies) for (const p of b) if (!skip.has(p.div)) { skip.add(p.div); dbg(p.div, "line-algo"); }
+      }
+      // A line of NAMES set over the body's size — a second title page inside
+      // the file, a response letter before its manuscript (R73): commas, and
+      // no lowercase word but "and".
+      for (const p of items) {
+        const t = p.item?.str?.trim() ?? "";
+        if (skip.has(p.div) || (p.item.height || 0) < dominant * 1.05 || (t.match(/,/g) || []).length < 2) continue;
+        const w = t.split(/[\s,]+/).filter(Boolean);
+        // ...under its title, half as large again: the names an acknowledgement
+        // lists are the page's body, on a page whose references outweigh it.
+        const ph = p.item.height || 8;
+        const titled = items.some((q) => q.item?.transform && (q.item.height || 0) >= ph * 1.4 && /[A-Za-zÀ-ɏ]{4}/.test(q.item.str) &&
+          q.item.transform[5] > p.item.transform[5] && q.item.transform[5] - p.item.transform[5] < ph * 6);
+        // (nor with a line of prose hard above or below it, in its own face)
+        const inProse = items.some((q) => q !== p && q.item?.transform && q.item.fontName === p.item.fontName && Math.abs((q.item.height || 0) - ph) < 0.6 &&
+          Math.abs(q.item.transform[5] - p.item.transform[5]) > ph * 0.6 && Math.abs(q.item.transform[5] - p.item.transform[5]) < ph * 1.6 && lowerWords([q]) >= 3);
+        if (titled && !inProse && w.length >= 5 && w.every((v) => v === "and" || /^[A-ZÀ-Ý]/.test(v))) {
+          for (const q of items) if (q.item?.transform && q.item.str.trim() && !skip.has(q.div) && Math.abs(q.item.transform[5] - p.item.transform[5]) < ph * 0.4 && (q.item.height || 0) >= dominant * 1.05) { skip.add(q.div); dbg(q.div, "front-matter"); }
         }
       }
     }
@@ -5510,6 +6010,63 @@ export class TypographyEngine {
     return null; // keep whatever PDF.js set
   }
 
+  /** How far the ink of `text` rises over its baseline, in em, in the
+   *  document's own face `name` (quoted) — or null while that has not loaded. */
+  #inkAscent(name, text) {
+    if (!this.#hasFace(name.slice(1, -1))) return null;
+    try {
+      this.#measureCtx ??= document.createElement("canvas").getContext("2d");
+      this.#measureCtx.font = `100px ${name}`;
+      const up = this.#measureCtx.measureText(text).actualBoundingBoxAscent / 100;
+      return up > 0.2 && up < 1.2 ? up : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The ink of a sign that HANGS from its baseline — the roots, sums and tall
+   *  brackets of a TeX extension face — in em of the document's own face:
+   *  { up, down, width }, or null for any other glyph, or an unloaded face. */
+  #hangingInk(fontName, text) {
+    if (!fontName || !this.#hasFace(fontName)) return null;
+    const key = `${fontName}|${text}`;
+    let ink = this.#hangCache.get(key);
+    if (ink === undefined) {
+      ink = null;
+      try {
+        this.#measureCtx ??= document.createElement("canvas").getContext("2d");
+        this.#measureCtx.font = `100px "${fontName}"`;
+        const m = this.#measureCtx.measureText(text);
+        const up = m.actualBoundingBoxAscent / 100, down = m.actualBoundingBoxDescent / 100;
+        if (up < 0.15 && down > 0.6) ink = { up, down, width: m.width / 100 };
+      } catch {
+        /* metrics unavailable — treated as any other glyph */
+      }
+      this.#hangCache.set(key, ink);
+    }
+    return ink;
+  }
+
+  /** Whether the PDF gives this lone character another width than its own face
+   *  does under that code: the face has the glyph under another. */
+  #foreignGlyph(item, text) {
+    if (!item.fontName || !this.#hasFace(item.fontName)) return false;
+    const key = `w|${item.fontName}|${text}`;
+    let width = this.#hangCache.get(key);
+    if (width === undefined) {
+      width = null;
+      try {
+        this.#measureCtx ??= document.createElement("canvas").getContext("2d");
+        this.#measureCtx.font = `100px "${item.fontName}"`;
+        width = this.#measureCtx.measureText(text).width / 100;
+      } catch {
+        /* metrics unavailable */
+      }
+      this.#hangCache.set(key, width);
+    }
+    return width !== null && Math.abs(width - item.width / item.height) > 0.08;
+  }
+
   /**
    * Browser ascent ratio — fontBoundingBoxAscent / (ascent + descent) — for a
    * CSS font-family, measured exactly as PDF.js's TextLayer measures it. PDF.js
@@ -5540,40 +6097,70 @@ export class TypographyEngine {
   }
 
   /**
-   * RENDERED alphabetic-baseline position for a CSS font-family, as a fraction
-   * of font-size, measured the way the browser actually lays the font out
-   * (line-height:1) — which can differ from the glyph bounding-box ascent
-   * (#ascentRatio) that PDF.js positions with. A zero-height inline marker with
+   * RENDERED alphabetic-baseline position for a CSS font-family at the font
+   * size in use, as a fraction of that size, measured the way the browser
+   * actually lays the font out (line-height:1). A zero-height inline marker with
    * `vertical-align:baseline` sits exactly on the baseline; its offset from the
-   * line-box top is the ratio. This is what we must match when we swap fonts:
-   * the embedded face's rendered baseline lands elsewhere than the substitute's
-   * bbox ascent, which is why the overlay drifted up. Cached per family.
+   * line-box top is the ratio.
+   *
+   * At the size in use, because the browser rounds a face's ascent and descent
+   * to whole pixels: the ratio steps with the size, and one measured at 1000 px
+   * — where the rounding vanishes — seated the redrawn text up to a pixel off
+   * the row of its kept neighbours, by a different amount at each zoom (R73).
+   *
+   * `faces` is [{ family, px, css }], css the style and weight the span is given;
+   * all that are not known yet are laid out together, in one flush. Cached per
+   * face and size; one measured before its face loaded is measured again after.
    */
-  #baselineRatio(fontFamily) {
-    if (!fontFamily) return 0.8;
-    const key = "bl:" + fontFamily;
-    if (this.#ascentCache.has(key)) return this.#ascentCache.get(key);
-    let ratio = 0.8;
-    try {
-      const probe = document.createElement("div");
-      probe.style.cssText =
-        "position:absolute;left:-99999px;top:0;visibility:hidden;white-space:nowrap;line-height:1;font-size:1000px;font-family:" +
-        fontFamily;
-      probe.textContent = "Hxbdfhklgjpqy";
-      const marker = document.createElement("span");
-      marker.style.cssText =
-        "display:inline-block;width:1px;height:0;vertical-align:baseline";
-      probe.append(marker);
-      document.body.append(probe);
-      const pr = probe.getBoundingClientRect();
-      const mr = marker.getBoundingClientRect();
-      if (pr.height > 0) ratio = (mr.top - pr.top) / pr.height;
-      probe.remove();
-    } catch {
-      /* keep default */
+  #seatFaces(faces) {
+    const loadedMemo = new Map();
+    const loaded = (family) => {
+      if (!loadedMemo.has(family)) loadedMemo.set(family, this.#faceLoaded(family));
+      return loadedMemo.get(family);
+    };
+    // A long session of zooming: emptied before the look-up below, or the faces
+    // it found known would be gone when their ratio is asked for.
+    if (this.#seatCache.size > 4000) { this.#seatCache.clear(); this.#seatProvisional.clear(); }
+    const fresh = new Map();
+    for (const { family, px, css } of faces) {
+      if (!family || !(px > 0)) continue;
+      const key = seatKey(family, px, css);
+      // Measured before the face had loaded, it is the fallback's: once more.
+      const known = this.#seatCache.has(key) && !(this.#seatProvisional.has(key) && loaded(family));
+      if (!known && !fresh.has(key)) fresh.set(key, { family, px, css });
     }
-    this.#ascentCache.set(key, ratio);
-    return ratio;
+    if (!fresh.size) return;
+    const host = document.createElement("div");
+    host.style.cssText = "position:absolute;left:-99999px;top:0;visibility:hidden";
+    const probes = [];
+    try {
+      for (const [key, { family, px, css }] of fresh) {
+        const probe = document.createElement("div");
+        probe.style.cssText = `position:absolute;left:0;top:0;white-space:pre;line-height:1;font-size:${px}px;${css || ""}`;
+        probe.style.fontFamily = family;
+        probe.textContent = "Hx";
+        const marker = document.createElement("span");
+        marker.style.cssText = "display:inline-block;width:1px;height:0;vertical-align:baseline";
+        probe.append(marker);
+        host.append(probe);
+        probes.push({ key, family, px, probe, marker });
+      }
+      document.body.append(host);
+      for (const p of probes) {
+        const ratio = (p.marker.getBoundingClientRect().top - p.probe.getBoundingClientRect().top) / p.px;
+        if (ratio > 0) this.#seatCache.set(p.key, ratio);
+        if (loaded(p.family)) this.#seatProvisional.delete(p.key);
+        else this.#seatProvisional.add(p.key);
+      }
+    } catch {
+      /* the default ratio */
+    } finally {
+      host.remove();
+    }
+  }
+
+  #baselineRatio(family, px, css = "") {
+    return this.#seatCache.get(seatKey(family, px, css)) ?? 0.8;
   }
 
   /**
@@ -5632,8 +6219,8 @@ export class TypographyEngine {
    * #readCanvasPixels, memoized for the duration of ONE processing pass.
    *
    * A pass read the same base canvas back three separate times — once for the
-   * canvas-rule detection, once for the ink checks, once for the baseline
-   * calibration — and each read is a full-page drawImage plus a synchronous
+   * canvas-rule detection, once for the ink checks, once for the text
+   * colour — and each read is a full-page drawImage plus a synchronous
    * GPU readback (tens of MB on a high-DPI page), with the shared scratch
    * canvas reallocated whenever the dimensions alternate between the base and
    * detail reads. The pixels are identical across the three: the pass does not
@@ -5716,6 +6303,11 @@ export class TypographyEngine {
             right: cr.left + x1 * sx + sx,
             top: cr.top + y0 * sy - sy,
             bottom: cr.top + y1 * sy + sy,
+            // Of that padding, what a mask may take: the ink is within half a page
+            // px of where the scan found it. A line set close on a rule showed the
+            // feet of its canvas letters in the rest, pale dashes over a table's
+            // bottom rule, or their tips under a footnote's (R73).
+            slack: (x1 - x0) * sx > (y1 - y0) * sy * 4 ? sy * 0.6 : 0,
           });
         }
       } else {
@@ -5806,13 +6398,18 @@ export class TypographyEngine {
         let shadeBoxes = null; // vector-art.mjs meta.shades: the coloured fills, PDF user space
         try {
           const OPS = globalThis.pdfjsLib?.OPS;
-          if (OPS) {
+          // (The render's own list, for its length only: drawing rewrites its paths.)
+          const drawn = task._internalRenderTask?.operatorList?.fnArray?.length ?? 0;
+          if (OPS && drawn <= ART_MAX_OPS) {
+            // A second parse in the worker: an operator list is its own
+            // rendering intent, not the render's.
             const opList = await page.getOperatorList({ annotationMode: globalThis.pdfjsLib.AnnotationMode?.ENABLE_FORMS });
             const bars = [];
             const meta = { hiddenText: 0, visibleText: 0, imageArea: 0 };
             entry.art = vectorArt(opList, OPS, page.view, bars, meta);
             entry.bars = bars;
             shadeBoxes = meta.shades ?? null;
+            entry.printed = printedWords(opList, OPS);
             // A scan with an OCR layer: every text operator invisible, the
             // glyphs the reader sees being the scanned image's. The text
             // layer says what the OCR read, and redrawn over the scan it put
@@ -6024,9 +6621,10 @@ export class TypographyEngine {
     return italic;
   }
 
-  async #processPage(pageView) {
+  async #processPage(pageView, inkRetry = false) {
     const pageNumber = pageView.id;
     this.#pageSeq.set(pageNumber, ++this.#passSeq);
+    if (!inkRetry) this.#inkRetry.reset(pageNumber);
     // A re-render (zoom) replaces the text layer DOM; drop any stale run.
     const prev = this.#pending.get(pageNumber);
     if (prev) {
@@ -6094,7 +6692,7 @@ export class TypographyEngine {
     // across lines, where each line has its own annotation rectangle.
     let urlRects = [];
     try {
-      const annotations = await pageView.pdfPage.getAnnotations();
+      const annotations = await this.#cachedPageData(pageView.pdfPage, "annots", () => pageView.pdfPage.getAnnotations());
       urlRects = annotations
         .filter((a) => a.subtype === "Link" && (a.url || a.unsafeUrl))
         .map((a) => a.rect); // [x0, y0, x1, y1] PDF coords
@@ -6163,13 +6761,20 @@ export class TypographyEngine {
     const isMath = (p) =>
       this.#isMathFont(pageView, p.item?.fontName, mathCache);
     const refsBoxes = this.#refsBoxes?.get(pageNumber);
+    const footView = pageView.pdfPage?.view;
+    const footY = footView ? footView[1] + (footView[3] - footView[1]) * 0.06 : -Infinity;
     const inRefsBox = (item) => {
       if (!refsBoxes || !item?.transform) return false;
       const x = item.transform[4];
       const y = item.transform[5];
-      return refsBoxes.some(
-        (b) => y >= b.y0 && y <= b.y1 && x >= b.x0 - 2 && x <= b.x1 + 2,
-      );
+      return refsBoxes.some((b) => {
+        if (!(x >= b.x0 - 2 && x <= b.x1 + 2)) return false;
+        if (y >= b.y0 && y <= b.y1) return true;
+        // (An entry's last line at the very foot of a page, where the list's
+        // reader takes it for a running foot: a line under the box, in its size.)
+        const h = (b.y1 - b.y0) / 1.4;
+        return y < b.y0 && y > b.y0 - h && y < footY && Math.abs((item.height || 0) - h) < 0.3;
+      });
     };
     const furnitureBoxes = this.#furnitureBoxes?.get(pageNumber);
     const inFurniture = (item) => {
@@ -6333,6 +6938,7 @@ export class TypographyEngine {
           x0: it.transform[4],
           x1: it.transform[4] + (it.width ?? 0),
           y: it.transform[5],
+          number: /^\d{1,3}$/.test(t),
         });
       }
     }
@@ -6358,6 +6964,18 @@ export class TypographyEngine {
     // math glyph that is deliberately left on the canvas.
     const joins = joinRuns(allPairs);
     for (const [div, n] of leadIn) joins.set(div, { ...(joins.get(div) || {}), lead: n });
+    // An operator's name that ends a prose span, its argument the math glyph
+    // right after it — "and moreover, diam" M, ") = inf" — is notation like one
+    // that is a span of its own (math-op): the segmenter leaves it plain (R73).
+    for (const p of allPairs) {
+      const it = p.item, m = it?.transform && it.height > 0 && /(?:^|[^A-Za-zÀ-ɏ-])([A-Za-z]{2,6})\s*$/.exec(it.str);
+      if (!m || !(MATH_OP_SPAN.test(m[1]) || /^(?:diam|vol|Vol|Ric|osc)$/.test(m[1]))) continue;
+      const end = it.transform[4] + (it.width ?? 0);
+      if (allPairs.some(({ item: q }) => q !== it && q?.transform && q.str.trim() && isSpecial({ item: q }) &&
+          q.transform[4] - end > -it.height * 0.2 && q.transform[4] - end < it.height * 0.45 && Math.abs(q.transform[5] - it.transform[5]) <= it.height * 0.5)) {
+        joins.set(p.div, { ...(joins.get(p.div) || {}), operator: true });
+      }
+    }
     // The page's body face, by characters set in it: a one-letter run kept in
     // another face is a math variable whatever its name says (the kept j of
     // an optimisation paper's "j-th" was in a face named neither italic nor
@@ -6492,16 +7110,22 @@ export class TypographyEngine {
       // word, says the number is body text.
       const continuesRef = () => {
         if (!REF_ITEM_START.test(trimmed) || idx <= 0) return false;
-        const prev = allPairs[idx - 1];
+        let k = idx - 1;
+        while (k > 0 && k > idx - 3 && !allPairs[k]?.item?.str.trim()) k--;
+        const prev = allPairs[k];
         if (!prev?.item || !prev.div?.isConnected) return false;
-        if (!(prev.item.transform[5] > item.transform[5] + (item.height || 8) * 0.5)) return false; // the line above
+        // ...or beside it, where the text layer is one item a word: "Listing",
+        // "4", "gives", in one face and size (R73).
+        if (prev.item.fontName === item.fontName && Math.abs(prev.item.transform[5] - item.transform[5]) < 0.5 &&
+          Math.abs((prev.item.height || 0) - (item.height || 0)) < 0.1 && prev.item.transform[4] < item.transform[4] && /^\d/.test(trimmed)) return REF_LEADER_END.test(prev.item.str.trim());
+        if (k !== idx - 1 || !(prev.item.transform[5] > item.transform[5] + (item.height || 8) * 0.5)) return false; // the line above
         return REF_LEADER_END.test(prev.item.str.trim());
       };
-      if (
-        isSpecial({ item }) ||
-        trimmed.length < 2 ||
-        (!/[A-Za-zÀ-ɏ]/.test(trimmed) && !hasCitations && !hasRefs && !continuesRef())
-      ) {
+      const wordless = trimmed.length < 2 || (!/[A-Za-zÀ-ɏ]/.test(trimmed) && !hasCitations && !hasRefs);
+      pair.refNumber = wordless && continuesRef();
+      // (numbers and a citation, "40 [7].": no word to emphasise, and the citation takes its colour with the others — R73)
+      pair.citesOnly = hasCitations && !/[A-Za-zÀ-ɏ]/.test(trimmed);
+      if (isSpecial({ item }) || (wordless && !pair.refNumber)) {
         return reject(div, "special-or-short");
       }
       // An operator name set upright in the TEXT face beside mathematics —
@@ -6559,6 +7183,36 @@ export class TypographyEngine {
         /^[A-Za-z][A-Za-z0-9-]*$/.test(trimmed) &&
         !this.#isItalicFont(pageView, item.fontName, italicCache2) && besideMath(true);
       if (mathName()) return reject(div, "math-name");
+      // A lone capital and its opening bracket in a face of their own: a map
+      // applied to its argument, "R (" in a script face (R73, a public paper).
+      if (bodyFont && item?.fontName && item.fontName !== bodyFont && /^[A-Z]\s?[([]$/.test(trimmed)) return reject(div, "math-name");
+      // ...or a named function and its bracket before a math glyph (R73).
+      if (bodyFont && item?.fontName && item.fontName !== bodyFont && /^(?:[+=−-]\s*)?[A-Z][A-Za-z]{2,}\($/.test(trimmed) && besideMath(false)) return reject(div, "math-name");
+      // ...or a formula's single letters with its signs, a bold vector in a
+      // face of its own: "x)", "z =", "u+b" (R73, a public paper). No word to
+      // emphasise, and drawn again it lost the accent the page sets over it —
+      // an item of its own, with no width to keep a mask off.
+      if (bodyFont && item?.fontName && item.fontName !== bodyFont && /[=+<>≤≥≈()[\]|]/.test(trimmed) && !/[A-Za-zÀ-ɏ]{2}/.test(trimmed) &&
+        !hasCitations && !hasRefs && !continuesRef() && besideMath(false)) return reject(div, "math-letters");
+      // The same accent over the letter a span opens with, whatever follows it.
+      const accented = () => {
+        if (!item?.transform || !(item.height > 0) || !/^[A-Za-z](?![A-Za-zÀ-ɏ'’])/.test(trimmed)) return false;
+        for (let k = Math.max(0, idx - 4); k <= idx + 1; k++) {
+          const q = allPairs[k]?.item;
+          if (!q?.transform || q === item || q.fontName === item.fontName || !/^\p{M}+$/u.test(q.str.trim())) continue;
+          if (Math.abs(q.transform[4] - item.transform[4]) < item.height * 0.5 && Math.abs(q.transform[5] - item.transform[5]) < item.height * 0.8) return true;
+        }
+        return false;
+      };
+      if (accented()) return reject(div, "accented");
+      // A short name set small and off the baseline, hard after a math glyph,
+      // is its index however long: at 0.81 of the body it was no script by
+      // size (scriptFrags), and "H" stood plain with a bold "pid" (R73).
+      if (dominant && item?.transform && item.height < dominant * 0.88 && /^[A-Za-z]{1,6}$/.test(trimmed) && allPairs.some(({ item: q }) => {
+        if (q === item || !q?.transform || !(q.height > item.height * 1.05) || !isSpecial({ item: q })) return false;
+        const gap = item.transform[4] - (q.transform[4] + (q.width ?? 0)), dy = Math.abs(q.transform[5] - item.transform[5]);
+        return Math.abs(gap) < q.height * 0.2 && dy >= q.height * 0.08 && dy <= q.height * 0.6;
+      })) return reject(div, "script-attach");
       // Two more names that are notation in the body's own face. A single
       // capitalised word that OPENS its line before an equals sign — the
       // label of an example row, "Input = [CLS] the man …", beside a "Label"
@@ -6573,8 +7227,8 @@ export class TypographyEngine {
           const q = q0.item;
           if (!q || q === item || !q.transform || !q.str.trim() || Math.abs(q.transform[5] - y) > h * 0.3) continue;
           const qx0 = q.transform[4], qx1 = qx0 + (q.width ?? 0);
-          if (qx0 >= x1 - h * 0.1 && (!right || qx0 < right.x0)) right = { x0: qx0, gap: qx0 - x1, t: q.str.trim() };
-          if (qx1 <= x0 + h * 0.1 && (!left || qx1 > left.x1)) left = { x1: qx1, gap: x0 - qx1, t: q.str.trim() };
+          if (qx0 >= x1 - h * 0.1 && (!right || qx0 < right.x0)) right = { x0: qx0, gap: qx0 - x1, t: q.str.trim(), font: q.fontName };
+          if (qx1 <= x0 + h * 0.1 && (!left || qx1 > left.x1)) left = { x1: qx1, gap: x0 - qx1, t: q.str.trim(), font: q.fontName };
         }
         return { h, left, right };
       };
@@ -6597,13 +7251,69 @@ export class TypographyEngine {
       // (it has spaces); so does an italic word (ITALIC_FONT).
       const otherFamily = () => {
         if (!bodyStem || !item?.fontName || item.fontName === bodyFont || /\s/.test(trimmed)) return false;
-        if (!/^[A-Za-z][A-Za-z0-9._-]*$/.test(trimmed) || (trimmed.match(/[A-Za-z]/g) || []).length < 2) return false;
+        // ("=" too: a run of a formula whose face draws a slash under that code,
+        // its subscripts in one item with their letters — R73, a public paper.)
+        if (!/^[A-Za-z][A-Za-z0-9._=-]*$/.test(trimmed) || (trimmed.match(/[A-Za-z]/g) || []).length < 2) return false;
         if ((faceChars.get(item.fontName) || 0) > pageChars * 0.1) return false;
         const stem = faceStem(item.fontName);
         if (!stem || stem === bodyStem) return false;
+        // (Not a paragraph's last word, alone on its line under a line of prose
+        // in the same face: R73, a private paper.)
+        if (/^[a-zà-ÿ]{2,}\.$/.test(trimmed) && item.transform && allPairs.some(({ item: q }) => q !== item && q?.transform && q.fontName === item.fontName &&
+              q.transform[5] > item.transform[5] && q.transform[5] - item.transform[5] <= item.height * 1.7 &&
+              Math.abs(q.transform[4] - item.transform[4]) <= item.height && (q.str.match(/(?:^|\s)[a-zà-ÿ]{2,}(?=\s|$)/g) || []).length >= 3)) return false;
         return !this.#isItalicFont(pageView, item.fontName, italicCache2);
       };
       if (otherFamily()) return reject(div, "other-family");
+      // Italic words that are a formula's ARGUMENT, hard between its brackets,
+      // which are set in the mathematics' face and not the body's: "f(<some
+      // words>) = 1" (R73, a private paper). Italics in brackets in prose have the body's.
+      if (/^[A-Za-z][A-Za-z ]*[A-Za-z]$/.test(trimmed) && trimmed.length <= 24 && item?.fontName !== bodyFont && this.#isItalicFont(pageView, item?.fontName, italicCache2)) {
+        const n = neighbours();
+        if (n?.left && n.right && n.left.gap < n.h * 0.25 && n.right.gap < n.h * 0.25 && /[([]$/.test(n.left.t) && /^[)\]]/.test(n.right.t) &&
+            n.left.font !== bodyFont && n.right.font !== bodyFont && n.left.font !== item.fontName &&
+            // (A small-set abstract's brackets are not the body's either, "cells
+            // (in vivo)": a mathematics face, or a relation after the bracket.)
+            (isMath({ item: { fontName: n.left.font } }) || /^[)\]]+\s*[=<>≤≥≈∈]/.test(n.right.t) ||
+             (/^[)\]]$/.test(n.right.t) && allPairs.some(({ item: q }) => {
+               const past = (q?.transform?.[4] ?? 0) - (item.transform[4] + (item.width ?? 0));
+               return past > 0 && past < n.h * 2 && Math.abs(q.transform[5] - item.transform[5]) <= n.h * 0.3 && /^[=<>≤≥≈∈]/.test(q.str.trim());
+             })))) return reject(div, "math-name");
+      }
+      // ...and an italic name hard against a formula's single glyph in another
+      // face, the field after its object: part of the formula (R73, a private
+      // paper). By its place, not its family: the sans and the serif of one
+      // foundry share a stem.
+      const fieldName = () => {
+        if (!/^[A-Za-z][A-Za-z0-9._-]*[A-Za-z0-9]$/.test(trimmed) || !item?.fontName || item.fontName === bodyFont || !this.#isItalicFont(pageView, item.fontName, italicCache2)) return false;
+        const n = neighbours();
+        return !!n?.left && n.left.gap < n.h * 0.12 && n.left.font !== item.fontName && /^[A-Za-z0-9.]$/.test(n.left.t);
+      };
+      if (fieldName()) return reject(div, "math-name");
+      // ...or an OPERAND: an italic name hard between two signs, one of which prose
+      // does not set against a word — "n ≤ <name>_k", "⟨X, <name>⟩", "<name>[i]"
+      // (R73, private papers). A parenthesis or a comma alone is prose's too.
+      const operand = () => {
+        if (!/^[A-Za-z][A-Za-z0-9]*$/.test(trimmed) || !item?.fontName || item.fontName === bodyFont || !this.#isItalicFont(pageView, item.fontName, italicCache2)) return false;
+        const n = neighbours();
+        if (!n) return false;
+        const near = (s) => !!s && s.gap < n.h * 0.45;
+        const sign = /^(?:[_⟨⟩|=<>≤≥≠≈+−×·∈∉←→⊕∥∧∨∩∪]+|\[)$/;
+        const L = near(n.left) ? n.left.t : "", R = near(n.right) ? n.right.t : "";
+        if (sign.test(R) || (sign.test(L) && L !== "[")) return true;
+        return false;
+      };
+      if (operand()) return reject(div, "math-name");
+      // An IDENTIFIER by its spelling, whatever share of the page its face has: a
+      // hump or an underscore inside one token set in a face of its own — oracle
+      // and algorithm names, "GetKey", "is_ready" (R73).
+      const identifier = () => {
+        if (!bodyFont || !item?.fontName || item.fontName === bodyFont || !/^[A-Za-z][A-Za-z0-9_.]*[A-Za-z0-9]$/.test(trimmed)) return false;
+        if (/[A-Za-z0-9]_[A-Za-z0-9]/.test(trimmed)) return true;
+        if (this.#isItalicFont(pageView, item.fontName, italicCache2)) return false;
+        return /[a-z][A-Z]|^[A-Z]{2,}[a-z]/.test(trimmed);
+      };
+      if (identifier()) return reject(div, "other-family");
       // Faked small caps: a font without small-cap glyphs sets \textsc as a
       // full-height capital followed by the word's remaining letters as
       // REDUCED capitals — "H"+"INT", "R"+"ETRIEVAL" (R55, a Times-set
@@ -6649,9 +7359,10 @@ export class TypographyEngine {
       // out as "â€" plus U+009D or U+FFFF, which the overlay's face draws
       // as nothing while the canvas drew the PDF's own glyph for it, and
       // the span, stretched back to its measured width, closed the space
-      // after the quote onto the next word (R58). No paper's prose holds
-      // such a character.
-      if (/[\u0080-\u009F\uFFFD\uFFFF]/.test(trimmed)) return reject(div, "mojibake");
+      // after the quote onto the next word (R58). A C0 control stands for a
+      // glyph the PDF's font never named — a joined "tt" read as U+001D, and
+      // the word lost both letters (R73). No paper's prose holds either.
+      if (/[\u0000-\u0008\u000E-\u001F\u007F-\u009F\uFFFD\uFFFF]/.test(trimmed)) return reject(div, "mojibake");
       // ...a letter outside Latin, or a Latin letter from the Extended-B and
       // IPA blocks no paper's prose uses ("ȃ!" was the span over "せて").
       if (pageMojibake && /[ƀ-ʯ]|(?!\p{Script=Latin})\p{L}/u.test(trimmed)) return reject(div, "mojibake");
@@ -6721,8 +7432,12 @@ export class TypographyEngine {
       // on three papers (R63's visual step).
       // A WORD, two letters at least: ", P" is a variable in the text face
       // with its script, and stays with it.
-      const resumes = /^[.,;:!?]\s*[A-Za-zÀ-ɏ]{2}/.test(trimmed);
-      if (scriptFrags.length && item?.transform && item?.height && trimmed.length <= 12 && proseWordsHere < 2 && !resumes) {
+      // (...the bracket that closed on the formula before it: "), because", R73.)
+      const resumes = /^[)\]]?[.,;:!?]\s*[A-Za-zÀ-ɏ]{2}/.test(trimmed);
+      // ...and "model [VLL" before a raised plus and "10]" is a citation's key
+      // of initials, with the word before it (R73, a public paper).
+      const citeKey = /[a-z]{3,}\s+\[[A-Z][A-Za-z]{1,4}$/.test(trimmed);
+      if (scriptFrags.length && item?.transform && item?.height && trimmed.length <= 12 && proseWordsHere < 2 && !resumes && !citeKey) {
         const sx0 = item.transform[4];
         const sx1 = sx0 + (item.width ?? 0);
         const sy = item.transform[5];
@@ -6740,6 +7455,10 @@ export class TypographyEngine {
               : -dy >= item.height * 0.08 && -dy <= item.height * 0.45;
           if (!inWin) continue; // same baseline / another line
           if (f.x0 > sx1 + 2 || f.x1 < sx0 - 2) continue; // not adjacent
+          // A number raised after a whole word in the text's own face is a
+          // footnote's mark, "the library³", and no exponent (R73, a public
+          // paper: a word alone between two faces stood plain for it).
+          if (f.number && dy > 0 && f.x0 >= sx1 - 2 && bodyFont && item.fontName === bodyFont && /^[A-Za-z][a-zà-ÿ]{3,}[.,;:)]?$/.test(trimmed)) continue;
           return reject(div, "script-attach");
         }
       }
@@ -6813,6 +7532,7 @@ export class TypographyEngine {
     // replaced (the frame shift below), which starts it over.
     let obsBox = new Float64Array(0);
     let obsN = 0;
+    let pairAt = null; // text-layer div -> its place in allPairs, for the span after one
     const syncObstacles = () => {
       if (obsN < obstacleRects.length) {
         obsBox = obstacleBoxes(obstacleRects, obsN, obsBox);
@@ -6835,6 +7555,7 @@ export class TypographyEngine {
     const shadeRects = []; // the page's coloured fills, client rects with the colour each shows, smallest first (mask pass)
     const strikeBoxes = []; // thin bars within candidates' masks' reach, same frame
     const descenderZones = []; // kept glyph runs' descender bands, masks cut around them
+    let wholeKept = null; // candidates whose text is left whole (leftWhole), obstacles from the start
     let zoneDrops = null; // candidates inside rule-bounded table zones — left on the canvas
     let inkCheck = null; // (rect) => canvas has ink under it — hidden-text veto
     let inkColor = null; // (rect) => { color: the glyphs' own colour unless black/grey, mixed: several }
@@ -6851,19 +7572,22 @@ export class TypographyEngine {
     // between, and the rects are taken in the frame the pixels were read in
     // (inkRuns), so the runs are the ones the batch would have measured.
     let runsDue = [];
+    const wholeInk = new Map(); // a span read as one colour, its last full stop still to be read -> that colour
     const paintRuns = () => {
       const due = runsDue;
       runsDue = [];
       if (this.#runsDue.get(pageNumber) === paintRuns) this.#runsDue.delete(pageNumber);
       if (holder.cancelled) return;
       const runsFor = due.map((span) => [span, inkRuns(span)]);
-      for (const [span, runs] of runsFor) {
+      for (const [span, read] of runsFor) {
+        const runs = read ?? (wholeInk.has(span) ? [] : null);
         if (!runs) continue;
         if (runs.uniform) span.style.setProperty("--fx-ink", runs.uniform);
         else if (runs.length) {
           this.#inkRuns.set(span, { runs, len: span.textContent.length });
           wrapInk(span, runs);
-        }
+        } else if (wholeInk.has(span)) span.style.setProperty("--fx-ink", wholeInk.get(span));
+        wholeInk.delete(span);
       }
     };
     let inkFit = null; // (rect) => how line-like the ink under it is — overlap resolver
@@ -6871,7 +7595,36 @@ export class TypographyEngine {
     let overlapVeto = null; // candidates whose rects pile on another candidate
     let hiddenDrops = null; // overlap losers judged hidden — pristine, NOT obstacles
     let obstacleSuppress = null; // kept spans judged hidden — no obstacle push
-    let baselineCal = null; // famKey -> measured marginTop (em) that lands overlay ink on canvas ink
+    // Font size of a pristine span, read once per printed size (PDF.js sets it
+    // from --font-height): a computed style per span is the dearer read.
+    const sizeMemo = new Map();
+    const fontPxOf = (div) => {
+      const h = div.style.getPropertyValue("--font-height");
+      let px = div.style.fontSize ? undefined : sizeMemo.get(h);
+      if (px === undefined) {
+        px = parseFloat(div.style.fontSize) || parseFloat(getComputedStyle(div).fontSize) || 0;
+        if (h && !div.style.fontSize) sizeMemo.set(h, px);
+      }
+      return px;
+    };
+    // How far below its box's top the CANVAS set a span's baseline, as a
+    // fraction of its font size: the PDF states the baseline, and the canvas
+    // draws it there to a tenth of a pixel. Null where it cannot be told.
+    const statedBaseline = (item, rect, px, layerRect) => {
+      const t = item?.transform, vp = pageView.viewport;
+      if (!t || !vpScale || !(px > 0) || Math.abs(t[1]) > 1e-6 || !(t[3] > 0) || !(vp?.height > 0)) return null;
+      // A capped canvas gets a CSS box a little short of the page's, and its
+      // content is squeezed into it; a detail canvas over it is not.
+      const cb = pageView.detailView?.canvas ? null : pageView.canvas?.getBoundingClientRect();
+      const box = cb?.height > 0 ? cb : layerRect;
+      const y = box.top + (vp.convertToViewportPoint(t[4], t[5])[1] * box.height) / vp.height;
+      return (y - rect.top) / px;
+    };
+    const ownFace = new Map(); // famKey -> the document's own face is registered
+    const hasOwnFace = (key) => {
+      if (!ownFace.has(key)) ownFace.set(key, this.#hasFace(key));
+      return ownFace.get(key);
+    };
     let wordIndex = 0;
     let i = 0;
     let stageYielded = false; // the one yield between the first stage and the batches
@@ -6929,8 +7682,7 @@ export class TypographyEngine {
         document.addEventListener("visibilitychange", onVisible);
         return;
       }
-      // Canvas reads (rule detection, ink/hidden-text checks, baseline
-      // calibration) are only meaningful once the page's canvas render has
+      // Canvas reads (rule detection, ink/hidden-text checks) are only meaningful once the page's canvas render has
       // FINISHED. A re-process can start while PDF.js is still painting
       // (zoom re-render, font-settle refresh): getImageData then sees a
       // partially painted page — real lines read as inkless and get vetoed
@@ -7001,6 +7753,18 @@ export class TypographyEngine {
           // the text box, and the next word's mask cut its right side off.
           if (!artBoxes.seen?.has(box)) artBoxes.push(pageView.viewport.convertToViewportRectangle(box));
           (artBoxes.seen ??= new Set()).add(box);
+          candidateDivs.delete(pairs[i].div);
+          obstacleDivs.push(pairs[i].div);
+          pairs.splice(i, 1);
+        }
+        // A line with a word the page prints in another font than the text layer
+        // says (misnamedWords): redrawn, its small capitals would come out as
+        // ordinary letters.
+        const misnamed = misnamedWords(baseline?.printed, allPairs.map((p) => p.item));
+        for (let i = misnamed ? pairs.length : 0; i--; ) {
+          const words = misnamed.get(pairs[i].item?.fontName);
+          if (!words || !(pairs[i].item.str.normalize("NFKC").match(/[A-Za-z]{3,}/g) ?? []).some((w) => words.has(w))) continue;
+          reject(pairs[i].div, "other-glyphs");
           candidateDivs.delete(pairs[i].div);
           obstacleDivs.push(pairs[i].div);
           pairs.splice(i, 1);
@@ -7102,12 +7866,12 @@ export class TypographyEngine {
           for (const s of shadeRects) { s.left += dx; s.right += dx; s.top += dy; s.bottom += dy; }
         }
       }
-      frame = { left: layerRect.left, top: layerRect.top };
+      frame = { left: layerRect.left, top: layerRect.top, width: layerRect.width, height: layerRect.height };
       const tObs = timing && !obstacleRects ? performance.now() : 0;
       if (!obstacleRects) {
         obstacleRects = [];
         // One snapshot per canvas for this whole block: the rule detection, the
-        // ink checks and the baseline calibration all read the same painted
+        // ink checks and the colour reads all take the same painted
         // base canvas, and a readback is the most expensive thing here.
         // Dropped at the end of the block, so a re-render never reuses pixels.
         const snapMemo = new Map(holder.pixels || []);
@@ -7220,6 +7984,21 @@ export class TypographyEngine {
               }
               return base;
             };
+            // What a verdict was read from, for the detail-canvas retry.
+            const pageBoxOf = (rect) => (frame.width > 0 && frame.height > 0 ? [
+              (rect.left - frame.left) / frame.width, (rect.top - frame.top) / frame.height,
+              (rect.right - frame.left) / frame.width, (rect.bottom - frame.top) / frame.height,
+            ] : null);
+            const noteRetry = (rect, s, kind, verdict) => {
+              if (s === base && !lowResSrc(s)) return; // sharp already
+              const box = pageBoxOf(rect);
+              if (box) this.#inkRetry.note(pageNumber, box, s !== base, kind, verdict);
+            };
+            // A retry that has to read the base again keeps the sharp verdict.
+            const sharpVerdict = (rect, s, kind) => {
+              const box = s === base && lowResSrc(s) ? pageBoxOf(rect) : null;
+              return box ? this.#inkRetry.judged(pageNumber, box, kind) : undefined;
+            };
             // page-level sanity: an unpainted canvas must not veto everything
             // Stops at the threshold: the count is only ever compared against
             // it, and a painted page crosses it within the first fraction of
@@ -7257,15 +8036,37 @@ export class TypographyEngine {
                 const d = [0, 0, 0];
                 let n = 0;
                 const bg = [0, 0, 0];
+                let fill = null;
                 for (let x = x0; x < x1; x += step) {
                   bg[0] = bg[1] = bg[2] = 0;
+                  let r = 0, g = 0, b = 0;
                   for (let y = b0; y < b1; y++) {
                     const i = (y * s.W + x) * 4;
                     if (s.d[i + 3] <= 40) continue;
                     if (s.d[i] > bg[0]) bg[0] = s.d[i];
                     if (s.d[i + 1] > bg[1]) bg[1] = s.d[i + 1];
                     if (s.d[i + 2] > bg[2]) bg[2] = s.d[i + 2];
+                    if (y < y0 || y >= y1) continue;
+                    if (s.d[i] > r) r = s.d[i];
+                    if (s.d[i + 1] > g) g = s.d[i + 1];
+                    if (s.d[i + 2] > b) b = s.d[i + 2];
                   }
+                  // The column's lightest is its paper — but a highlighter's
+                  // stroke lower than the line's box leaves white above it,
+                  // against which the yellow read as ink and the black words
+                  // came out olive (R73). A flat fill in the rows read (one
+                  // value, wider than a glyph's edge) is the paper there, and under
+                  // the stem beside it, which leaves none of it to see.
+                  if (Math.max(bg[0] - r, bg[1] - g, bg[2] - b) >= 24) {
+                    const is = (px, y) => {
+                      const i = (y * s.W + px) * 4;
+                      return px >= 0 && px < s.W && Math.abs(s.d[i] - r) <= 4 && Math.abs(s.d[i + 1] - g) <= 4 && Math.abs(s.d[i + 2] - b) <= 4;
+                    };
+                    let flat = 0; // rows of it two columns wide: a stem's edge is one value too, one column of it
+                    for (let y = y0; y < y1; y++) if (is(x, y) && (is(x - 1, y) || is(x + 1, y))) flat++;
+                    if (r >= 128 && g >= 128 && b >= 128 && flat >= Math.max(3, (y1 - y0) * 0.25)) fill = [r, g, b];
+                    if (fill) { bg[0] = fill[0]; bg[1] = fill[1]; bg[2] = fill[2]; }
+                  } else fill = null;
                   if (bg[0] < 128 || bg[1] < 128 || bg[2] < 128) continue;
                   for (let y = y0; y < y1; y++) {
                     const i = (y * s.W + x) * 4;
@@ -7427,8 +8228,29 @@ export class TypographyEngine {
                       // red, the black comma after a green link digit black.
                       // (A dark colour reads below the letter's bar: the
                       // span's bar, in a shape no tint has, speaks for it.)
-                      const own = inkColour(ink.d, LOCAL_CHROMA, true) ?? inkColour(ink.d, SPAN_CHROMA, true);
-                      chars.push({ punct: true, color: ink.n >= 4 && own ? `rgb(${own.join(", ")})` : null, n: ink.n });
+                      // inkOf reads the middle of the box it is given, where a comma
+                      // or full stop has next to no ink: it took the colour of the
+                      // link digit whose edge stood there (R73). Those are read at
+                      // the foot of the line, by a box whose middle that is.
+                      const foot = /[.,]/.test(node.data[k]);
+                      const read = (l, to) => {
+                        const t = r.top + dy + (foot ? r.height * 0.33 : 0);
+                        return inkOf({ left: l - pad + dx, right: to + pad + dx, top: t, bottom: t + r.height * (foot ? 0.95 : 1), height: r.height * (foot ? 0.95 : 1) }, 1, 4, LOCAL_CHROMA, false, false);
+                      };
+                      const at = foot ? read(r.left, r.right) : ink;
+                      let own = at.n >= 4 ? inkColour(at.d, LOCAL_CHROMA, true) ?? inkColour(at.d, SPAN_CHROMA, true) ??
+                        // (orange and light blue have a tint's shape: a span that is one colour vouches for them)
+                        (wholeInk.has(span) ? inkColour(at.d, SPAN_CHROMA, false) : null) : null;
+                      // The width pass can also leave the mark a pixel or two left
+                      // of its canvas copy, over that digit. With a space after it,
+                      // the ink half a width further on is the mark's alone: plain
+                      // black there, the colour was the digit's.
+                      if (own && (k + 1 >= node.data.length || /\s/.test(node.data[k + 1]))) {
+                        const far = read(r.left + r.width / 2, r.right + r.width / 2);
+                        const c = far.n >= 4 ? inkColour(far.d, 0, false) : null;
+                        if (c && Math.max(...c) - Math.min(...c) < 45) own = null;
+                      }
+                      chars.push({ punct: true, color: own ? `rgb(${own.join(", ")})` : null, n: at.n });
                     } else if (ink.n < 4) chars.push({});
                     else if (color) chars.push({ color, n: ink.n });
                     else {
@@ -7457,6 +8279,8 @@ export class TypographyEngine {
               // column beside a glyph is not evidence for.
               inkCheck = (rect, exact = false) => {
                 const s = srcFor(rect);
+                const earlier = exact ? undefined : sharpVerdict(rect, s, "ink");
+                if (earlier !== undefined) return earlier;
                 const bandT = rect.top + rect.height * 0.3;
                 const bandB = rect.bottom - rect.height * 0.3;
                 const x0 = Math.max(0, Math.floor((rect.left - s.cr.left) * s.csx));
@@ -7499,7 +8323,7 @@ export class TypographyEngine {
                 const hasInk = n > 0 && hits >= Math.max(Math.min(6, Math.ceil(n * 0.15)), n * 0.02);
                 // A no-ink VETO from a capped-resolution read may be dropping
                 // a real line — redo the page once sharp pixels arrive.
-                if (!hasInk && !exact && lowResSrc(s)) this.#inkRetryPages.add(pageView.id);
+                if (!exact && (s !== base || !hasInk)) noteRetry(rect, s, "ink", hasInk);
                 return hasInk;
               };
               // Ink-fit score for the overlap resolver below: how well the
@@ -7510,8 +8334,7 @@ export class TypographyEngine {
               // hidden span lying on larger print (ink bleeding through both
               // edges), or a full-width hidden line whose only ink is a SHORT
               // printed neighbour (ink extent ≪ rect extent) scores ≤0.
-              inkFit = (rect) => {
-                const s = srcFor(rect);
+              const fitIn = (s, rect) => {
                 const x0 = Math.max(0, Math.floor((rect.left - s.cr.left) * s.csx));
                 const x1 = Math.min(s.W, Math.ceil((rect.right - s.cr.left) * s.csx));
                 const y0 = Math.max(0, Math.floor((rect.top - s.cr.top) * s.csy));
@@ -7571,6 +8394,16 @@ export class TypographyEngine {
                   n: nCols,
                 };
               };
+              // `retry`: the overlap resolver's verdicts may queue the page,
+              // judged or, from coarse pixels, too small to judge.
+              inkFit = (rect, retry = false) => {
+                const s = srcFor(rect);
+                const earlier = retry ? sharpVerdict(rect, s, "fit") : undefined;
+                if (earlier !== undefined) return earlier;
+                const fit = fitIn(s, rect);
+                if (retry) noteRetry(rect, s, "fit", fit);
+                return fit;
+              };
             }
           }
         } catch {
@@ -7608,7 +8441,7 @@ export class TypographyEngine {
           const fits = new Map();
           const fitOf = (b) => {
             if (!inkFit) return null;
-            if (!fits.has(b.div)) fits.set(b.div, inkFit(b.r));
+            if (!fits.has(b.div)) fits.set(b.div, inkFit(b.r, true));
             return fits.get(b.div);
           };
           for (let bi2 = 0; bi2 < boxes.length; bi2++) {
@@ -7651,9 +8484,6 @@ export class TypographyEngine {
               }
               const fa = fitOf(A);
               const fb = fitOf(B);
-              // Pair judged from coarse (or no) pixels: the tie/loss may be
-              // wrong — redo the page once a sharp detail canvas covers it.
-              if (fa?.lr || fb?.lr || !fa || !fb) this.#inkRetryPages.add(pageView.id);
               if (globalThis.__fxDebug) {
                 const rr = (r) => [r.left, r.top, r.width, r.height].map((v) => Math.round(v * 10) / 10);
                 (globalThis.__fxOverlap ||= []).push({
@@ -7847,6 +8677,10 @@ export class TypographyEngine {
               const gx0 = Math.min(...group.map((g) => g.r.left));
               const gx1 = Math.max(...group.map((g) => g.r.right));
               const z = group[0].z;
+              // A line half as wide again as the rules it stands between is no
+              // row of theirs: short rules of a figure beside a paragraph (R73,
+              // a private paper).
+              if (gx1 - gx0 > (z.x1 - z.x0) * 1.5 && lw >= 2) continue;
               const prev = lastExempt.get(zi);
               // A prose paragraph between two framed listings stands CLEAR of
               // the rules that bracket it (frames carry padding, and there is
@@ -7858,8 +8692,11 @@ export class TypographyEngine {
               const gy0 = Math.min(...group.map((g) => g.r.top));
               const gy1 = Math.max(...group.map((g) => g.r.bottom));
               const lineH = gy1 - gy0;
+              // (A paragraph's last line may stand close over the next listing's
+              // rule: the line under one already told to be prose, worded like it, R73.)
               const clearOfRules =
-                gy0 - z.yTop >= lineH * 0.5 && z.yBot - gy1 >= lineH * 0.5;
+                gy0 - z.yTop >= lineH * 0.5 &&
+                (z.yBot - gy1 >= lineH * 0.5 || (lw >= 4 && prev != null && lineKey - prev <= ZONE_CONT_LINES && z.yBot >= gy1));
               // A vertical rule through the MIDDLE of the line is a cell
               // border: a row of wordy cells spans the table like a sentence
               // ("Constraint extraction for logical | Yes, but diffi-" in a
@@ -7925,9 +8762,26 @@ export class TypographyEngine {
                 if (exemptLine) {
                   const t = g.pr.div.textContent.trim();
                   const slw = proseWordCount(t);
-                  if (slw >= 2 || (slw >= 1 && t.length >= 12)) continue;
+                  if (slw >= 2 || (slw >= 1 && t.length >= 12) || REF_LEADER_END.test(t)) continue;
                 }
                 zoneDrops.add(g.pr.div);
+              }
+            }
+          }
+          // The zone's last line, when it is a sentence that runs on under the
+          // zone, is that sentence's: a note below a boxed listing had its first
+          // line plain and its second emphasised (R73, a public paper).
+          if (zoneDrops.size) {
+            const placed = pairs.map((pr) => ({ pr, r: pr.div.getBoundingClientRect() })).filter((q) => q.r.height > 0);
+            for (const { pr, r } of placed) {
+              if (!zoneDrops.has(pr.div)) continue;
+              const t = pr.div.textContent.trim();
+              if (proseWordCount(t) < 5 || /[.!?:;]$/.test(t)) continue;
+              const next = placed.find((q) => q.r.top > r.top + r.height * 0.5 && q.r.top - r.top <= r.height * 1.4 &&
+                Math.abs(q.r.left - r.left) <= r.height * 0.2 && Math.abs(q.r.height - r.height) <= r.height * 0.05);
+              if (next && !zoneDrops.has(next.pr.div) && next.pr.item?.fontName === pr.item?.fontName &&
+                  /^[a-zà-ÿ]/.test(next.pr.div.textContent.trim()) && proseWordCount(next.pr.div.textContent) >= 3) {
+                for (const q of placed) if (Math.abs(q.r.top - r.top) <= r.height * 0.3 && q.r.left >= r.left - 1 && q.r.right <= Math.max(r.right, next.r.right) + r.height) zoneDrops.delete(q.pr.div);
               }
             }
           }
@@ -8038,14 +8892,69 @@ export class TypographyEngine {
           /* canvas zone guard unavailable — classification skips still apply */
         }
         const itemOf = new Map(allPairs.map((p) => [p.div, p.item]));
-        const candRects = pairs.map((p) => p.div.getBoundingClientRect()); // the processed spans' boxes, for the symbol probe below
-        for (const d of obstacleDivs) {
+        // Candidates that stay on the canvas after all are obstacles like the rest,
+        // and known before the first mask is laid. Found out in their own batch
+        // they came too late for a word of the batch before: its cover took the
+        // comma of ", 2012; Le" on a page here and there, whenever a slow machine
+        // ended a batch between the two (R73).
+        wholeKept = new Set();
+        for (const p of pairs) {
+          if (hiddenDrops.has(p.div)) continue;
+          if (zoneDrops?.has(p.div) || overlapVeto.has(p.div)) {
+            const q = p.div.getBoundingClientRect();
+            if (q.width > 0 && q.height > 0 && (overlapVeto.has(p.div) || !inkCheck || !(q.width > 1 && q.height > 1) || inkCheck(q))) obstacleRects.push(q);
+          } else if (leftWhole(p.div.textContent) && !p.refNumber && !(p.citesOnly && /\[/.test(p.div.textContent))) wholeKept.add(p.div);
+        }
+        const candRects = pairs.map((p) => (wholeKept.has(p.div) ? new DOMRect(0, 0, 0, 0) : p.div.getBoundingClientRect())); // the processed spans' boxes, for the symbol probe below
+        let allRects = null; // every span's box, when first asked for
+        // The same box from the first letter to the last: the space a word ends on can
+        // lie under the letter after it (R73).
+        const letterRects = new Map();
+        const lettersOf = (i) => {
+          let q = letterRects.get(i);
+          if (q) return q;
+          q = candRects[i];
+          const n = pairs[i].div.firstChild, t = n?.nodeType === 3 && n === pairs[i].div.lastChild ? n.data : "";
+          if (q.width > 0 && t.trim() && t !== t.trim()) {
+            const range = document.createRange();
+            range.setStart(n, t.length - t.trimStart().length);
+            range.setEnd(n, t.trimEnd().length);
+            q = range.getBoundingClientRect();
+          }
+          letterRects.set(i, q);
+          return q;
+        };
+        for (const d of [...obstacleDivs, ...wholeKept]) {
           if (!d.isConnected) continue;
           // Lost the ink-fit resolution against a real overlapping span:
           // this kept span is a hidden copy — its pixels are the winner's.
           if (obstacleSuppress?.has(d)) continue;
-          const r = d.getBoundingClientRect();
+          let r = d.getBoundingClientRect();
           if (!(r.width > 0) || !(r.height > 0)) continue;
+          // A symbol set tight against prose: the text-layer box is the
+          // substitute face's, wider than the room the page gives the glyph, and
+          // reached into the next word — whose first letter, spared with the
+          // symbol, showed its canvas copy beside the redrawn one (R73). The
+          // symbol ends where that word begins. On the same line only: a wave
+          // glyph under a word stands in a lower box, and keeps all of it.
+          // (A math letter whose code lost its high part reads as a Hangul
+          // syllable, U+D400 up, and is measured as wide as one.)
+          // (So is a formula's letter, and a bracket under a letter's code; a CJK
+          // bracket for an angle one is three times as wide as the PDF says.)
+          const lone = (d.textContent || "").trim(), loneItem = itemOf.get(d);
+          if (/^(?:[^\p{L}\p{N}\s_.,;]|[\uD400-\uD7A3])$/u.test(lone) ||
+            (/^\p{L}$/u.test(lone) && !!loneItem && (isMath({ item: loneItem }) || (!!bodyFont && loneItem.fontName !== bodyFont)))) {
+            const least = Math.min(r.width * 0.5, loneItem?.width > 0 && vpScale ? loneItem.width * vpScale * 0.9 : Infinity);
+            let left = r.left, right = r.right;
+            for (let i = 0; i < candRects.length; i++) {
+              let q = candRects[i];
+              if (Math.abs(q.top - r.top) > r.height * 0.2 || Math.abs(q.bottom - r.bottom) > r.height * 0.2 || q.right <= left || q.left >= right) continue;
+              q = lettersOf(i);
+              if (q.left > r.left + least && q.left < right && q.right > r.right) right = q.left;
+              if (q.right < r.right - least && q.right > left && q.left < r.left) left = q.right;
+            }
+            if (right - left >= least && (right < r.right || left > r.left)) r = new DOMRect(left, r.top, right - left, r.height);
+          }
           // A skipped span whose rect's ink is NOT its own glyphs is hidden
           // text (an invisible layer's math/heading lines land here via the
           // candidate filters, never reaching the overlap resolver): either
@@ -8071,17 +8980,96 @@ export class TypographyEngine {
           // copy, and the words' masks erased the wave. It takes the plain
           // ink check instead.
           const wordy = /[\p{L}\p{N}]/u.test(d.textContent || "");
+          const low = /^[_,.]+$/.test((d.textContent || "").trim());
+          // A tall bracket hangs from its baseline: its box, set by the ascent of
+          // the substitute face, stands over its ink or clear above it — read as
+          // blank, it was no obstacle at all, and the mask of the line below cut
+          // its foot to slivers (R73). Followed down, row by row, to the first
+          // row with no ink; a line set against it without one leaves nothing to
+          // tell the two apart, and it is left as it was.
+          //
+          // Its own face says where the ink is. The box is not used at all then:
+          // cut out of the masks, it bared the middle of the line ABOVE, whose
+          // words showed their canvas copy beside the redrawn one — under a
+          // root, a sum, a tall bracket (R73).
+          const sign = (d.textContent || "").trim();
+          const signItem = itemOf.get(d);
+          let hangs = !low && /^\S{1,2}$/u.test(sign) ? this.#hangingInk(signItem?.fontName, sign) : null;
+          // A sign with no character of its own (a bare control code: the
+          // extension face came without a Unicode map) cannot be measured. The
+          // page's ink says it: unbroken from the baseline to well under where
+          // any letter's tail ends, down to a clear row (R73, a public paper).
+          // So does a sum, a root or an integral under a code its own face does not
+          // answer to: its box, a line's height above its ink, was cut out of the
+          // line above, whose words showed their canvas copy (R73, public papers).
+          // An upright sign has ink over its baseline and little below: not this.
+          // (...or under a letter's code, "P" for the sum: the face, asked for that
+          // letter, answers with another's, of another width than the PDF gives.)
+          // (...or a bracket several lines tall, built of pieces under the codes of
+          // ordinary ones and as wide: those end a quarter em under the baseline.)
+          const piece = /^[()[\]{}|]$/.test(sign) && !!bodyFont && signItem?.fontName !== bodyFont && isMath({ item: signItem }) && !isItalic({ item: signItem });
+          const reach = piece ? 9 : 3.2;
+          if (!hangs && inkCheck && signItem?.height > 0 && (piece ? true : /^[!-~]$/.test(sign) ? this.#foreignGlyph(signItem, sign) : /^[\x00-\x1f\u220f-\u2211\u221a-\u221c\u222b-\u2233\u22c0-\u22c3\u2a00-\u2a06]{1,2}$/.test(sign))) {
+            const em = r.height, base = r.top + this.#ascentRatio(d.style.fontFamily) * em;
+            // (Two signs in one item too, a bracket inside a parenthesis.)
+            // (By thirds of its width: one thin stroke is all a sum has halfway down.)
+            // (A brace's piece draws its stem right of the box an ordinary one has.)
+            const third = (piece ? Math.max(r.width, em * 0.9) : r.width) / 3;
+            const row = (y) => [0, 1, 2].some((k) => inkCheck({ left: r.left + k * third, right: r.left + (k + 1) * third, top: y - 0.75, bottom: y + 1.75, width: third, height: 2.5 }, true));
+            let y = base + em * 0.15;
+            while (y < base + em * reach && row(y)) y += 1;
+            if (y > base + em * 0.75 && y < base + em * reach) hangs = { up: 0.05, down: (y - base) / em, width: piece ? Math.max(0.9, signItem.width / signItem.height) : signItem.width / signItem.height };
+          }
+          if (hangs && signItem.height > 0) {
+            const em = r.height, own = (signItem.width / signItem.height) * em;
+            const base = r.top + this.#ascentRatio(d.style.fontFamily) * em;
+            const right = r.left + Math.max(r.width, own);
+            const top = base - hangs.up * em - 1;
+            let foot = base + hangs.down * em + 1;
+            // One code can stand for several sizes of the sign in the face: of
+            // another width, the size measured is not the size printed. Follow
+            // the ink down from the baseline then, no further than that size.
+            // (Every size of a TeX root is one em wide: always, for a root. The
+            // largest was measured for one a line shorter, R73.)
+            if ((sign === "√" || Math.abs(hangs.width * em - own) > em * 0.03) && inkCheck) {
+              const w = right - r.left;
+              const row = (y) => inkCheck({ left: r.left, right, top: y - 0.75, bottom: y + 1.75, width: w, height: 2.5 }, true);
+              let y = base + em * 0.5;
+              while (y < foot && row(y)) y += 1;
+              foot = Math.max(y, base + em * 0.6);
+            }
+            descenderZones.push({ left: r.left - 1, right: right + 1, top, bottom: foot, own: { left: r.left, right } });
+            obstacleRects.push({ left: r.left, right, top, bottom: foot, width: right - r.left, height: foot - top, art: { top }, cut: true });
+            continue;
+          }
+          if (inkCheck && !wordy && !low && /^\S{1,2}$/u.test((d.textContent || "").trim())) {
+            const wide = Math.max(r.width, r.height * 0.62);
+            const row = (y) => inkCheck({ left: r.left, right: r.left + wide, top: y - 0.75, bottom: y + 1.75, width: wide, height: 2.5 }, true);
+            const end = r.bottom + r.height * 2.8;
+            let y = r.bottom;
+            while (y < end && row(y)) y += 1;
+            if (y > r.bottom + r.height * 0.4 && y < end) descenderZones.push({ left: r.left - 1, right: r.left + wide + 1, top: r.bottom - r.height * 0.3, bottom: y, own: { left: r.left, right: r.left + wide } });
+          }
           if (artKept.has(d)) {
             /* always an obstacle */
           } else if (inkFit && wordy && r.width > 40 && r.height > 8) {
             const f = inkFit(r);
-            if (f && f.core - f.edgeMin - f.pen < 0.4) continue;
+            // (Only where another line's box does reach into this one: with none
+            // near, the ink is its own. A run-in heading's last word, a frame's
+            // edge over it and the next line's stems under it, was no obstacle,
+            // and the cover of that line took the tail of its g, R73.)
+            const straddled = () => (allRects ??= allPairs.map((p) => p.div.getBoundingClientRect())).some((q) =>
+              Math.abs(q.top - r.top) + Math.abs(q.bottom - r.bottom) + Math.abs(q.left - r.left) > 0.5 && q.width > 0 &&
+              Math.min(q.right, r.right) - Math.max(q.left, r.left) > 2 && Math.min(q.bottom, r.bottom) - Math.max(q.top, r.top) > r.height * 0.2);
+            if (f && f.core - f.edgeMin - f.pen < 0.4 && straddled()) continue;
           } else if (inkCheck && r.width > 1 && r.height > 1) {
-            // An underscore, comma or period inks BELOW its text-layer box
-            // (the box ends above the descenders), so its own box reads as
-            // empty: "nf_disc_req" lost both underscores to the neighbours'
-            // masks. Look under the box for those.
-            const low = /^[_,.;]+$/.test((d.textContent || "").trim());
+            // An underscore, comma or period inks at the FOOT of its text-layer
+            // box or below it, by the ascent PDF.js gave the box — never in the
+            // middle, where the plain check looks: an identifier lost its
+            // underscores to the neighbours' masks. Look under the box for
+            // those, and in its foot: a comma whose box holds it whole read as
+            // blank once it was ten canvas pixels wide, and the italic word
+            // before it took its tail, so it read as a period (R73).
             // (inkCheck samples the middle of the box it is given: centre it on
             // the band just under the box.)
             const probe = low ? { left: r.left, right: r.right, top: r.bottom - r.height * 0.2, bottom: r.bottom + r.height * 0.35, width: r.width, height: r.height * 0.55 } : r;
@@ -8091,8 +9079,22 @@ export class TypographyEngine {
             // (inkCheck reads the middle 40% of what it is given, so it is
             // handed the box whose middle 40% that part is.)
             const reads = (t, b) => ({ left: r.left, right: r.right, width: r.width, top: t - (b - t) * 0.75, bottom: b + (b - t) * 0.75, height: (b - t) * 2.5 });
-            const artInk = () => !wordy && !low && inkCheck(reads(r.top + r.height * 0.3, r.bottom));
-            if (!inkCheck(probe) && !artInk()) continue;
+            const artInk = () => !wordy && inkCheck(reads(r.top + r.height * (low ? 0.6 : 0.3), r.bottom));
+            // ...and between the two: over a face with a high ascent the foot of the
+            // box is where the line's baseline is, a period is a few pixels in it,
+            // and neither look found them — the italic word before it took half the
+            // period (R73, a public paper). A band on the baseline alone.
+            const footInk = () => {
+              if (!low) return false;
+              const base = r.top + this.#ascentRatio(d.style.fontFamily) * r.height;
+              return inkCheck(reads(base - r.height * 0.13, base + r.height * 0.03));
+            };
+            // ...and one or two glyphs ink where they please: a closing quote at the
+            // top of its box, a subscript's thin "f" beside the middle. Taken for
+            // blank they were no obstacle, and the next word's cover took their
+            // edge (R73, public papers). The whole box, for those.
+            const shortInk = () => !low && /^\S{1,2}$/u.test((d.textContent || "").trim()) && inkCheck(reads(r.top + r.height * 0.08, r.bottom));
+            if (!inkCheck(probe) && !artInk() && !footInk() && !shortInk()) continue;
           }
           // A kept glyph run's descenders leave its text-layer box: below
           // it (the box comes from the substitute face's ascent), and to
@@ -8103,6 +9105,16 @@ export class TypographyEngine {
           // a superscript's band is the middle of that word's line. Below
           // that word's baseline the tail is cut in full (`tail`).
           const dh = r.height;
+          // An underscore, comma or period is protected where its ink is, the
+          // foot of the box, and no higher: over it stands the top of an italic
+          // word leaning out of its own box, and spared whole, the
+          // box showed that word's canvas copy beside the redrawn one (R73).
+          if (low) {
+            const top = r.top + dh * 0.6;
+            descenderZones.push({ left: r.left - 0.5, right: r.right, top, bottom: r.bottom + dh * 0.25, own: { left: r.left, right: r.right } });
+            obstacleRects.push({ left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, art: { top } });
+            continue;
+          }
           descenderZones.push({ left: r.left - dh * 0.2, right: r.right, top: r.bottom - dh * 0.3, bottom: r.bottom + dh * 0.25, own: { left: r.left, right: r.right, tail: true } });
           // A wordless run is glyph art — ulem's wavy underline is a row of
           // wave glyphs, under the word, in a box whose top reaches up into
@@ -8146,8 +9158,10 @@ export class TypographyEngine {
             let bR = r.right + reach, bL = r.left - reach;
             for (const q of candRects) {
               if (q.bottom <= r.top || q.top >= r.bottom) continue;
-              if (q.left >= r.right - 1) bR = Math.min(bR, q.left + 0.5);
-              if (q.right <= r.left + 1) bL = Math.max(bL, q.right - 0.5);
+              // (Or that begins INSIDE it, the box being a substitute face's: the
+              // ink was followed through the word's own first letter, R73.)
+              if (q.left >= r.right - 1 || (q.right > r.right && q.left > r.left + r.width * 0.3)) bR = Math.min(bR, q.left + 0.5);
+              if (q.right <= r.left + 1 || (q.left < r.left && q.right < r.right - r.width * 0.3)) bL = Math.max(bL, q.right - 0.5);
             }
             let right = r.right, left = r.left;
             for (let x = r.right; x + 1 <= bR; x += 1) {
@@ -8160,11 +9174,57 @@ export class TypographyEngine {
             }
             if (right > r.right || left < r.left) rr = { left, right, top: r.top, bottom: r.bottom, width: right - left, height: r.height };
           }
+          // A longer kept run ends on such a glyph too: the d of an italic "sid", the
+          // script letter of "∈ U" (R73). Its last glyph leans out the same way.
+          const lean = !symbol && slanted;
+          // ...and into a neighbour that opens on PUNCTUATION: the hook of a kept
+          // italic f leans over the bracket after it, inside that item's own box,
+          // and its cover cut the end off (R73). A bracket or a comma stands off
+          // its box's edge, so ink that runs on from the glyph and ends at a
+          // blank column before a sixth of the height is the glyph's. Upper half
+          // only, where the hook is and a comma is not.
+          if (slanted && inkCheck) {
+            const at = candRects.findIndex((q) => q.left - r.right >= -1.5 && q.left - r.right <= Math.max(1.5, dh * 0.12) && q.top < r.top + dh * 0.5 && q.bottom > r.top + dh * 0.5);
+            if (at >= 0 && /^[^\p{L}\p{N}\s]/u.test(pairs[at].div.textContent)) {
+              // (inkCheck reads the middle two fifths of the box it is given.)
+              const column = (x) => [0, 1, 2, 3].some((k) => {
+                const top = r.top + dh * (k * 0.125 - 0.09375), height = dh * 0.3125;
+                return inkCheck({ left: x, right: x + 0.5, width: 0.5, top, bottom: top + height, height }, true);
+              });
+              // (A comma or a full stop has no ink up there at all: further.)
+              const limit = r.right + dh * (/^[,.;:]/.test(pairs[at].div.textContent) ? 0.35 : 0.17);
+              let x = r.right;
+              if (column(r.right - 0.5)) while (x < limit && column(x)) x += 0.5;
+              if (x > r.right && x < limit) descenderZones.push({ left: r.right - 0.5, right: x, top: r.top, bottom: r.top + dh * 0.5 });
+            }
+          }
+          // A kept letter whose accent came at the end of the text before it
+          // (EDGE_ACCENT): the accent stands over this box, no item of its own
+          // says so, and the cover of the line above took its top off (R73).
+          if (/^\p{L}$/u.test(kept)) {
+            let before = d.previousElementSibling;
+            while (before && !before.textContent.trim()) before = before.previousElementSibling;
+            if (before && EDGE_ACCENT.test(before.textContent)) {
+              descenderZones.push({ left: r.left, right: r.right + dh * 0.1, top: r.top - dh * 0.2, bottom: r.top + dh * 0.3 });
+            }
+          }
+          // A kept capital can begin at the very top of its box, by the ascent of
+          // the face the box was made from: the line above, set close, covered the
+          // bar of a T (R73). Its own face says where its ink begins.
+          if (kItem?.fontName) {
+            const up = this.#inkAscent(`"${kItem.fontName}"`, kept);
+            const inkTop = up === null ? r.bottom : r.top + (this.#ascentRatio(d.style.fontFamily) - up) * dh - 1;
+            if (candRects.some((q) => q.top < r.top - dh * 0.5 && q.bottom + q.height * 0.28 > inkTop && q.bottom < r.top + dh * 0.4 && q.left < r.right && q.right > r.left)) {
+              descenderZones.push({ left: r.left, right: r.right, top: inkTop, bottom: r.bottom, own: { left: r.left, right: r.right } });
+            }
+          }
           // The overhang is cut only from mask PADDING: `own` keeps the cut
           // out of an abutting processed word's glyph box ("system¹", a
           // subscript with no space before it), whose canvas copy it bared.
           if (/^[/\\|]$/.test(kept) || symbol || script) {
             descenderZones.push({ left: r.left - dh * 0.15, right: r.right + dh * 0.15, top: r.top, bottom: r.bottom, own: { left: r.left, right: r.right } });
+          } else if (lean) {
+            descenderZones.push({ left: r.right - 0.5, right: r.right + dh * 0.15, top: r.top + dh * 0.1, bottom: r.bottom - dh * 0.1, own: { left: r.left, right: r.right } });
           }
           if (protectSet.has(d)) {
             // A protected span (displayed formula) has structural canvas art —
@@ -8180,103 +9240,6 @@ export class TypographyEngine {
           } else {
             obstacleRects.push(rr);
           }
-        }
-        // Baseline snap: measure, per font family, the marginTop (em) that
-        // lands the overlay's rendered ink exactly on the canvas ink. The
-        // metric formula (ascentRatio − baselineRatio) leaves a sub-pixel to
-        // ~1px font-specific residual — enough for a processed word to sit
-        // visibly off the row of a kept neighbour (inline math, mono). The
-        // canvas still holds the original glyphs at this point (masks are
-        // DOM-side and none exist yet), so compare its ink-top under each
-        // pristine span with where the post-swap face would paint, and take
-        // the per-family median. Off-screen / CSS-stretched / low-res
-        // canvases are rejected (metric fallback keeps correctness).
-        baselineCal = new Map();
-        try {
-          const canvas = pageView.canvas;
-          // Same painted canvas the ink checks above already snapshotted, so
-          // this reuses those pixels (and the box they were measured with)
-          // instead of paying a third full-page readback for the page.
-          const memoized = this.#snapshotFor(canvas, snapMemo);
-          const cr = memoized?.cr ?? canvas?.getBoundingClientRect();
-          const csx = cr && cr.width > 0 ? canvas.width / cr.width : 0;
-          const csy = cr && cr.height > 0 ? canvas.height / cr.height : 0;
-          const dpr = window.devicePixelRatio || 1;
-          // ONE snapshot for up to 150 sampled lines: a getImageData per line
-          // was 150 separate GPU readbacks off PDF.js's canvas (see
-          // #readCanvasPixels) — slow, and what made the browser warn.
-          const snap = csx > 0 && csy > dpr * 0.85 ? memoized : null;
-          if (snap) {
-            this.#measureCtx ??= document.createElement("canvas").getContext("2d");
-            const samples = new Map();
-            const rej = { w: 0, xy: 0, ink: 0, asc: 0, bl: 0 };
-            let inspected = 0;
-            for (const pair of pairs) {
-              if (inspected >= 150) break;
-              const div = pair.div;
-              const text = div.textContent;
-              if (!text || text.trim().length < 6) continue;
-              const family = this.#fontFamilyFor(pair) || div.style.fontFamily;
-              if (!family) continue;
-              const key = famKey(family);
-              let arr = samples.get(key);
-              if (!arr) samples.set(key, (arr = []));
-              if (arr.length >= 10) continue;
-              const r = div.getBoundingClientRect();
-              if (!(r.width > 40) || !(r.height > 6)) { rej.w++; continue; }
-              const x0 = Math.round((r.left - cr.left) * csx) + 2;
-              const x1 = Math.round((r.right - cr.left) * csx) - 2;
-              const y0 = Math.round((r.top - cr.top) * csy) - 3;
-              const y1 = Math.round((r.top - cr.top + r.height * 0.75) * csy);
-              if (x0 < 0 || y0 < 0 || x1 > canvas.width || y1 > canvas.height || x1 - x0 < 20) { rej.xy++; continue; }
-              inspected++;
-              // Index the page snapshot in place of a per-line getImageData;
-              // the x0/y0/x1/y1 guard above keeps every offset inside it.
-              const bw = x1 - x0, bh = y1 - y0;
-              let top = -1;
-              for (let y = 0; y < bh && top < 0; y++) {
-                let dark = 0;
-                for (let x = 0; x < bw; x++) {
-                  const k = ((y0 + y) * snap.W + (x0 + x)) * 4;
-                  if (snap.d[k] < 120 && snap.d[k + 1] < 120 && snap.d[k + 2] < 120 && ++dark >= 2) { top = y; break; }
-                }
-              }
-              if (top < 0) { rej.ink++; continue; }
-              const mode = this.#settings.fontMode ?? "original";
-              const scale = FONT_SCALES[mode] ?? 1.0;
-              const fontPx = (parseFloat(getComputedStyle(div).fontSize) || r.height) * scale;
-              this.#measureCtx.font = `${fontPx}px ${family}`;
-              const asc = this.#measureCtx.measureText(text).actualBoundingBoxAscent;
-              if (!(asc > 0) || !(fontPx > 0)) { rej.asc++; continue; }
-              // Predicted overlay ink top with zero margin: rendered baseline
-              // = blRatio × fontPx below the box top, ink rises `asc`
-              // above it. Pixel-validated (probe-bl2 red-vs-black offsets).
-              const predictedNoMargin = r.top + this.#baselineRatio(family) * fontPx - asc;
-              // The canvas ink's top, in the span's own frame (viewport CSS
-              // px): the snapshot row where the dark run began, back through
-              // the canvas scale. This line was lost in 1cff7e0 and its use
-              // below threw, inside the try, on the first sample of every
-              // page — so no family was ever calibrated and the metric
-              // fallback did all the re-seating for a month (R55).
-              const canvasInkTop = (y0 + top) / csy + cr.top;
-              arr.push((canvasInkTop - predictedNoMargin) / fontPx);
-            }
-            for (const [family, arr] of samples) {
-              if (arr.length < 3) continue;
-              arr.sort((a, b) => a - b);
-              const med = arr[Math.floor(arr.length / 2)];
-              if (Math.abs(med) <= 0.15) baselineCal.set(family, med);
-            }
-            if (globalThis.__fxDebug) {
-              (globalThis.__fxCal ??= []).push({
-                page: pageNumber, rej,
-                samples: [...samples.entries()].map(([k, a]) => [k.slice(0, 24), a.length]),
-                cal: [...baselineCal.entries()].map(([k, v]) => [k.slice(0, 24), +v.toFixed(4)]),
-              });
-            }
-          }
-        } catch {
-          /* canvas unreadable — the metric fallback below still applies */
         }
       }
       // True when a rect substantially overlaps a skipped (obstacle) span.
@@ -8338,25 +9301,16 @@ export class TypographyEngine {
         // Never past the spans whose colours were read ahead for it.
         const end = Math.min(inkColor && inkAhead > i ? inkAhead : i + chunkNow(), pairs.length);
         const batch = [];
-        // A bundled face drawn at a scale (FONT_SCALES) sizes each span from
-        // its own font size, read here with the geometry: read in the content
-        // pass below, after the spans before it had been rewritten, every
-        // read forced a style recalculation of the dirtied text layer — one
-        // per span, sixty per batch. Nothing the content pass writes before
-        // that read changes a span's font size.
-        const readsBasePx = (() => {
-          const m = this.#settings.fontMode ?? "original";
-          return m !== "original" && Boolean(FONT_STACKS[m]) && (FONT_SCALES[m] ?? 1.0) !== 1.0;
-        })();
+        const mode = this.#settings.fontMode ?? "original";
+        const isBundled = mode !== "original" && Boolean(FONT_STACKS[mode]);
+        const faceScale = isBundled ? (FONT_SCALES[mode] ?? 1.0) : 1.0;
         // Read pass: pristine geometry.
         for (let j = i; j < end; j++) {
           const pair = pairs[j];
           const rect = pair.div.getBoundingClientRect();
           // Inside a rule-bounded table zone: table interior stays on the
-          // canvas; its rect becomes an obstacle so neighbours' masks clamp.
+          // canvas; its rect is an obstacle, so neighbours' masks clamp.
           if (zoneDrops?.has(pair.div)) {
-            const zoneInk = !inkCheck || !(rect.width > 1 && rect.height > 1) || inkCheck(rect);
-            if (zoneInk && rect.width > 0 && rect.height > 0) obstacleRects.push(rect);
             pair.div.dataset.fxTable = "1";
             if (globalThis.__fxDebug && !pair.div.dataset.fxWhy) pair.div.dataset.fxWhy = "table-rules";
             continue;
@@ -8382,8 +9336,13 @@ export class TypographyEngine {
           // doubles/garbles the spot — leave both on the canvas, which
           // shows exactly what the document renders.
           if (overlapVeto?.has(pair.div)) {
-            if (rect.width > 0 && rect.height > 0) obstacleRects.push(rect);
             if (globalThis.__fxDebug && !pair.div.dataset.fxWhy) pair.div.dataset.fxWhy = "dup-overlap";
+            continue;
+          }
+          // Math-heavy text or a wrapped URL/email continuation: left on the
+          // canvas in its original face (its obstacle was laid above).
+          if (wholeKept?.has(pair.div)) {
+            if (globalThis.__fxDebug && !pair.div.dataset.fxWhy) pair.div.dataset.fxWhy = "url-or-math";
             continue;
           }
           // A candidate overlapping skipped content is a duplicate of it —
@@ -8399,7 +9358,9 @@ export class TypographyEngine {
           // reapplyEmphasis, used after the find controller rewrites a div).
           const wordStart = wordIndex;
           const join = joins.get(pair.div);
-          const result = emphasizeParts(pair.div.textContent, settings, wordIndex, join);
+          const result = emphasizeParts(pair.div.textContent, settings, wordIndex, join) ??
+            // (a reference's number, an item of its own: no word in it, and it takes the reference's colour)
+            (pair.refNumber || (pair.citesOnly && /\[/.test(pair.div.textContent)) ? { parts: [{ text: pair.div.textContent, bold: false }], wordIndex } : null);
           if (!result) {
             // Math-heavy text or a wrapped URL/email continuation: leave it on
             // the canvas in its original face, and add it to the obstacles so
@@ -8409,26 +9370,70 @@ export class TypographyEngine {
             continue;
           }
           wordIndex = result.wordIndex;
-          const targetW =
+          let targetW =
             vpScale && pair.item?.width > 0
               ? pair.item.width * vpScale
               : rect.width;
-          const basePx = readsBasePx
-            ? parseFloat(pair.div.style.fontSize) || parseFloat(getComputedStyle(pair.div).fontSize)
-            : undefined;
-          batch.push({ pair, parts: result.parts, rect, targetW, wordStart, join, basePx });
+          // The accent at this span's end belongs to the kept letter after it,
+          // which it stands over: the item is as wide as the accent's place on
+          // that letter makes it, the surplus went to the spaces, the last word
+          // was pushed against the formula and the accent drawn twice (R73).
+          // It stays on the canvas with its letter, and the prose ends where the
+          // letter begins. (Over it, so the letter begins INSIDE this item: a
+          // tilde for "about" that merely stands before a kept number is this
+          // item's own, and taken for an accent it was drawn by neither layer.)
+          let accent = false;
+          if (EDGE_ACCENT.test(pair.div.textContent)) {
+            pairAt ??= new Map(allPairs.map((p, n) => [p.div, n]));
+            let n = pairAt.get(pair.div) + 1;
+            while (n < allPairs.length && !allPairs[n].div?.textContent.trim()) n++;
+            const next = allPairs[n]?.div;
+            if (next && !next.dataset.fxDone && !pairs.some((p) => p.div === next)) {
+              const nr = next.getBoundingClientRect(), end = rect.left + targetW;
+              if (nr.width > 0 && nr.top < rect.bottom - rect.height * 0.4 && nr.bottom > rect.top + rect.height * 0.4 &&
+                nr.left > end - rect.height && nr.left < end - rect.height * 0.15 && nr.left > rect.left) {
+                accent = true;
+                targetW = nr.left - rect.left;
+              }
+            }
+          }
+          // The face the span is redrawn in, its size, and where the baseline
+          // belongs: read here with the geometry. Read in the content pass
+          // below, after the spans before it had been rewritten, each read
+          // forced a style recalculation of the dirtied text layer.
+          const basePx = fontPxOf(pair.div);
+          const origFamily = pair.div.style.fontFamily;
+          const family = this.#fontFamilyFor(pair);
+          const faceChanges = !!family && famKey(family) !== famKey(origFamily);
+          // A bundled face REPLACES the document's, so the span carries that
+          // one's style along, or italic emphasis flattens to roman and inline
+          // bold to regular. The document's own face is already the italic or
+          // the bold one: asked for in italics again, a face whose file does not
+          // say it is one was slanted a second time (R73). Without either — a
+          // font PDF.js registered no face for — the generic needs the style.
+          const restyle = faceChanges && (isBundled || !hasOwnFace(famKey(family)));
+          // ...except a roman face the PDF itself SLANTS, by a sheared text
+          // matrix: no italic face says so, and an italic name came out upright
+          // (R73, a public paper).
+          const tm = pair.item?.transform;
+          const sheared = !!tm && Math.abs(tm[1]) < 0.01 * Math.abs(tm[0]) && tm[2] / tm[3] > 0.1 && tm[2] / tm[3] < 0.5;
+          const italic = (restyle && isItalic(pair)) || (faceChanges && sheared), bold = restyle && isBold(pair);
+          const face = { family, px: basePx * faceScale, css: (italic ? "font-style:italic;" : "") + (bold ? "font-weight:700;" : "") };
+          const stated = faceChanges ? statedBaseline(pair.item, rect, basePx, layerRect) : null;
+          batch.push({ pair, parts: result.parts, rect, targetW, wordStart, join, basePx, origFamily, family, faceChanges, italic, bold, face, stated, accent });
         }
+        this.#seatFaces(batch.filter((e) => e.faceChanges).map((e) => e.face));
         // Content + font pass: rewrite each span as bold-prefix + rest, swap in
         // the chosen face, and RE-SEAT THE BASELINE. PDF.js set each span's top
-        // from the ascent ratio of the font it assigned, so its baseline = the
-        // canvas baseline; our face's ratio differs, which would slide the
-        // glyphs off that baseline (rendering visibly higher/lower than the
-        // canvas, and leaving the mask short of the canvas descenders). Shift by
-        // the ratio difference, in `em` so it survives zoom/DPI re-layout.
+        // from the ascent ratio of the font it assigned; our face's ratio
+        // differs, which would slide the glyphs off the canvas baseline
+        // (rendering visibly higher/lower than the canvas, and leaving the mask
+        // short of the canvas descenders). Shift by the difference, in `em`; a
+        // zoom re-renders the layer, and the pass measures at the new size.
         // Geometry is re-measured AFTER this pass, so masks and width correction
         // track what is actually rendered at the corrected position.
         for (const entry of batch) {
-          const { pair, parts } = entry;
+          const { pair, parts, origFamily, family, faceChanges } = entry;
           const span = pair.div;
           // Before snapshotting/replacing the markup — a drag between the idle
           // chunks could have parked PDF.js's live .endOfContent in here.
@@ -8445,8 +9450,6 @@ export class TypographyEngine {
           });
           this.#wordStart.set(span, entry.wordStart);
           if (entry.join) this.#joinCtx.set(span, entry.join);
-          const origFamily = span.style.fontFamily;
-          const family = this.#fontFamilyFor(pair);
           // Decided from the face this span will ACTUALLY render in, which is
           // the incoming family only until the swap below replaces it.
           const frag = this.#emphasisFragment(
@@ -8454,63 +9457,38 @@ export class TypographyEngine {
             this.#spacePaintsInk(family || origFamily),
           );
           span.replaceChildren(frag);
-          const mode = this.#settings.fontMode ?? "original";
-          const isBundled = mode !== "original" && Boolean(FONT_STACKS[mode]);
+          if (entry.accent) { this.#edgeAccent.add(span); tuckAccent(span); } else this.#edgeAccent.delete(span);
           if (family && family !== origFamily) {
             span.style.fontFamily = family;
-            // A bundled face REPLACES the embedded one — carry the original
-            // face's style along, or italic emphasis flattens to roman and
-            // inline bold to regular (the browser synthesizes oblique/bold
-            // from the 400/700 faces). Original-font mode never enters here
-            // with a real face change (the swap only re-quotes the family).
-            if (famKey(family) !== famKey(origFamily)) {
-              if (isItalic(pair)) span.style.fontStyle = "italic";
-              if (isBold(pair)) span.style.fontWeight = "700";
-              const scale = isBundled ? (FONT_SCALES[mode] ?? 1.0) : 1.0;
-              if (scale !== 1.0) {
-                const basePx =
-                  entry.basePx ??
-                  (parseFloat(span.style.fontSize) || parseFloat(getComputedStyle(span).fontSize));
-                if (basePx > 0) {
-                  span.style.fontSize = `${(basePx * scale).toFixed(3)}px`;
-                }
-              }
+            if (entry.italic) span.style.fontStyle = "italic";
+            if (entry.bold) span.style.fontWeight = "700";
+            if (faceChanges && faceScale !== 1.0 && entry.basePx > 0) {
+              span.style.fontSize = `${entry.face.px.toFixed(3)}px`;
             }
           }
-          // Re-seat the baseline. Preferred: the per-family CANVAS-MEASURED
-          // margin (baselineCal) — it lands the rendered ink exactly on the
-          // canvas ink, so processed words sit in the same row as kept
-          // neighbours (inline math, mono identifiers). Fallback when the
-          // canvas wasn't measurable: the metric difference between where
-          // PDF.js put the box (origFamily bbox ascent) and where our face
-          // actually draws its baseline. Both are em-relative, so they
-          // survive zoom/DPI re-layout.
           const fam = family || origFamily;
           if (!faceLoaded(fam)) usedFonts.add(famKey(fam));
           if (origFamily && !faceLoaded(origFamily)) usedFonts.add(famKey(origFamily));
-          // Only where the rendered face changes: with the same face PDF.js's
-          // own placement is right, and a calibration applied there would
-          // move every processed span by the measurement's own noise.
-          const faceChanges = !!family && famKey(family) !== famKey(origFamily);
-          const cal = faceChanges && fam && !globalThis.__fxNoCal ? baselineCal?.get(famKey(fam)) : undefined; // __fxNoCal: test introspection
-          // The metric fallback applies ONLY when the rendered FACE actually
-          // changes (bundled reading fonts). When the face is the same and
-          // just the family STRING differs (our quoted swap of the embedded
-          // face), PDF.js's own placement is already correct — the formula's
-          // bbox-vs-baseline difference is measurement noise that pushed
-          // Libertine-faced papers ~0.12em off the canvas row.
-          const scale = isBundled ? (FONT_SCALES[mode] ?? 1.0) : 1.0;
-          const dEm =
-            cal !== undefined
-              ? cal
-              : family && famKey(family) !== famKey(origFamily)
-                ? (this.#ascentRatio(origFamily) / scale) - this.#baselineRatio(family)
-                : 0;
-          if (Math.abs(dEm) > 0.004) span.style.marginTop = `${dEm.toFixed(4)}em`;
+          // Re-seat the baseline: from where the PDF puts it, or failing that
+          // where PDF.js put the box (the ascent ratio of the face it assigned),
+          // to where the browser draws this face's at this size. Only where the
+          // rendered face changes: with the same face PDF.js's own placement is
+          // right.
+          if (faceChanges) {
+            const assigned = this.#ascentRatio(origFamily);
+            const stated = entry.stated !== null && Math.abs(entry.stated - assigned) <= 0.15 ? entry.stated : assigned;
+            const dEm = stated / faceScale - this.#baselineRatio(family, entry.face.px, entry.face.css);
+            if (Math.abs(dEm) > 0.004) span.style.marginTop = `${dEm.toFixed(4)}em`;
+          }
           span.dataset.fxDone = "1";
           const ink = inkColor?.(entry.rect, span);
           if (ink?.mixed) entry.mixedInk = true;
-          else if (ink?.color) span.style.setProperty("--fx-ink", ink.color);
+          // A coloured link's own full stop is black ("Table 4."), too little ink
+          // to call the span mixed: the end of a short span is read by itself.
+          else if (ink?.color && inkRuns && /[\p{L}\p{N})\]][.,;:]$/u.test(span.textContent.trim()) && span.textContent.trim().length <= 24) {
+            entry.mixedInk = true;
+            wholeInk.set(span, ink.color);
+          } else if (ink?.color) span.style.setProperty("--fx-ink", ink.color);
         }
         // Re-measure pass: one layout flush. The post-change rect is the bolded
         // text in the new face at the corrected baseline. The computed font
@@ -8542,7 +9520,8 @@ export class TypographyEngine {
         // sits in the text layer above the mask, so kept inline math survives.
         syncObstacles();
         syncZones();
-        for (const { rect, rect2, targetW } of batch) {
+        for (const entry of batch) {
+          const { rect, rect2, targetW } = entry;
           const r2 = rect2 || rect;
           if (!(rect.width > 0) || !(r2.height > 0)) continue;
           const h = Math.max(rect.height, r2.height);
@@ -8554,8 +9533,14 @@ export class TypographyEngine {
           let B = Math.max(rect.bottom, r2.bottom) + padY;
           // Every obstacle reaching into the padded box as it stands — the
           // edges move as each one clamps them (obstacleBoxes).
+          const corners = [];
           for (let k = nextBoxInto(obsBox, obsN, 0, L, R, T, B); k < obsN; k = nextBoxInto(obsBox, obsN, k + 1, L, R, T, B)) {
             const o = obstacleRects[k];
+            // A sign hanging from the line above is cut out of the mask exactly, by
+            // its zone: as a neighbour it moved the mask's end past this line's own
+            // first word, which showed its canvas copy under the redrawn one (R73).
+            // Not one that stands beside this line's letters: it bounds the mask.
+            if (o.cut && (o.bottom <= r2.top + h * 0.5 || o.top >= r2.top + h * 0.5)) continue;
             // Glyph art under this span's glyphs (a wavy underline) is cut out
             // of the mask exactly; clamped like text, its box — which reaches
             // up into the word — pulled the mask's END in, baring the canvas
@@ -8576,12 +9561,24 @@ export class TypographyEngine {
               B = Math.min(B, Math.max(o.top, r2.bottom + h * 0.15));
               continue;
             }
+            // ...and one beside this span bounds it at the span's own end: the
+            // margin kept round a formula took the last stem of the word before.
+            const end = rect.left + (targetW || rect.width);
+            if (o.core && o.core.left >= end - 1) {
+              R = Math.min(R, Math.max(o.left, end));
+              continue;
+            }
+            if (o.core && o.core.right <= rect.left + 1) {
+              L = Math.max(L, Math.min(o.right, rect.left));
+              continue;
+            }
+            const oTop = o.top + (o.slack || 0), oBottom = o.bottom - (o.slack || 0);
             // Obstacle reaches into the padding — pull the nearest padded edge
             // back to it, but never past the span's own glyph rect.
             if (o.left >= rect.right) R = Math.min(R, o.left);
             else if (o.right <= rect.left) L = Math.max(L, o.right);
-            else if (o.top >= r2.bottom) B = Math.min(B, o.top);
-            else if (o.bottom <= r2.top) T = Math.max(T, o.bottom);
+            else if (o.top >= r2.bottom) B = Math.min(B, oTop);
+            else if (o.bottom <= r2.top) T = Math.max(T, oBottom);
             else {
               // The obstacle overlaps the glyph rect itself (kerned or abutting
               // neighbours, slight measurement overlap — e.g. the big "C" of a
@@ -8592,6 +9589,13 @@ export class TypographyEngine {
               // canvas.
               const cutL = o.right - L, cutR = R - o.left, cutT = o.bottom - T, cutB = B - o.top;
               const m = Math.min(cutL, cutR, cutT, cutB);
+              // It stands on the line above or below, or is a rule under it, and only
+              // the edge of its box is in this one's: cut out there. Pulled back from
+              // it sideways, the mask bared the line's first letter (R73).
+              if ((m === cutL || m === cutR) && !o.art && (o.bottom <= r2.top + h * 0.2 || o.top >= r2.bottom - h * 0.2)) {
+                corners.push(o);
+                continue;
+              }
               // Vertical cuts are floored at the span's OWN glyph rect: a
               // protect zone (underline/frame padding) expanded into the line
               // above must not strip that line's mask off its own descenders —
@@ -8607,9 +9611,9 @@ export class TypographyEngine {
               // own descender band (r2.bottom + 0.15h), else the canvas
               // lower halves peek out as doubled text (UC-Scheme P2/P3).
               else if (m === cutT && cutT <= (B - T) * 0.45) {
-                T = o.bottom - o.top <= 5 ? o.bottom : Math.min(o.bottom, Math.max(T, r2.top - h * 0.05));
+                T = o.bottom - o.top <= 5 ? oBottom : Math.min(o.bottom, Math.max(T, r2.top - h * 0.05));
               } else if (m === cutB && cutB <= (B - T) * 0.45) {
-                B = o.bottom - o.top <= 5 ? o.top : Math.max(o.top, Math.min(B, r2.bottom + h * 0.15));
+                B = o.bottom - o.top <= 5 ? oTop : Math.max(o.top, Math.min(B, r2.bottom + h * 0.15));
               }
             }
           }
@@ -8633,13 +9637,50 @@ export class TypographyEngine {
           let pieces = [[L, T, R, B]];
           // A zone reaching down into THIS span's own line stops just inside the
           // top of its box, where its glyphs carry no ink: deeper, the cut bared
-          // the tops of its own canvas capitals (a sliver beside the "T" of
-          // "To" under a kept subscript).
-          const ownTop = r2.top + h * 0.05;
+          // the tops of its own canvas capitals (a sliver beside a line's
+          // first capital under a kept subscript). How far that is depends on the face
+          // and the words: a fixed twentieth of the box cut the feet off a deep
+          // subscript over a face with low ascenders (R73).
+          let ownTop = r2.top + h * 0.05;
+          for (let zk = nextZoneInto(zoneBox, zoneN, 0, L, R, T, B, rect.left, rect.left + (targetW || rect.width)); zk < zoneN; zk = nextZoneInto(zoneBox, zoneN, zk + 1, L, R, T, B, rect.left, rect.left + (targetW || rect.width))) {
+            const z = descenderZones[zk];
+            if (z.top >= r2.top || z.bottom <= ownTop) continue;
+            const up = this.#inkAscent(`"${entry.pair.item?.fontName}"`, entry.pair.div.textContent);
+            if (up !== null) ownTop = Math.max(ownTop, rect.top + ((entry.stated ?? this.#ascentRatio(entry.origFamily)) - up - 0.04) * entry.basePx);
+            break;
+          }
           const spanL = rect.left, spanR = rect.left + (targetW || rect.width);
+          const cuts = [];
+          const cutOut = (c) => {
+            if (c.right <= L || c.left >= R || c.bottom <= T || c.top >= B || c.bottom <= c.top) return;
+            cuts.push(c);
+            pieces = pieces.flatMap(([l, t, r, b, up, down]) => {
+              if (c.right <= l || c.left >= r || c.bottom <= t || c.top >= b) return [[l, t, r, b, up, down]];
+              const zt = Math.max(t, c.top), zb = Math.min(b, c.bottom);
+              // Empty pieces are dropped HERE: a zero- or negative-width one still
+              // "intersects" the next zone and splits again, 4x per zone — a line
+              // of many kept runs hung the page for over a minute.
+              // (`up`, `down`: another piece begins at that edge — see below.)
+              const u = zt > t || up, d = zb < b || down;
+              return [[l, t, r, zt, up, false], [l, zb, r, b, false, down], [l, zt, Math.min(r, c.left), zb, u, d], [Math.max(l, c.right), zt, r, zb, u, d]]
+                .filter(([pl, pt, pr, pb]) => pr > pl && pb > pt);
+            });
+          };
+          // Where this line's letters end: round ones dip under the baseline.
+          const feetAt = rect.top + ((entry.stated ?? this.#ascentRatio(entry.origFamily)) + 0.035) * entry.basePx + 0.5;
+          for (const o of corners) {
+            const thin = o.bottom - o.top <= 6; // a rule: exactly
+            if (o.bottom <= r2.top + h * 0.2) cutOut({ left: o.left, right: o.right, top: o.top, bottom: thin ? o.bottom - (o.slack || 0) : Math.min(o.bottom, ownTop) });
+            else cutOut({ left: o.left, right: o.right, top: thin ? o.top + (o.slack || 0) : Math.max(o.top, feetAt), bottom: o.bottom });
+          }
           for (let zk = nextZoneInto(zoneBox, zoneN, 0, L, R, T, B, spanL, spanR); zk < zoneN; zk = nextZoneInto(zoneBox, zoneN, zk + 1, L, R, T, B, spanL, spanR)) {
             const zone = descenderZones[zk];
-            let z = zone.top < r2.top ? { ...zone, bottom: Math.min(zone.bottom, ownTop) } : zone;
+            // (Not a glyph BESIDE this span on its own line, whose box, a substitute
+            // face's, only begins higher: it is cut out down its whole height, up to
+            // this span's own box, below. Taken for the line above's, a script L
+            // lost the ends of its strokes, R73.)
+            const beside = zone.own && zone.bottom > r2.top + h * 0.5 && (zone.own.right <= rect.left + 1 || zone.own.left >= spanR - 1);
+            let z = zone.top < r2.top && !beside ? { ...zone, bottom: Math.min(zone.bottom, ownTop) } : zone;
             // A glyph-art cut never bares this span's own glyph core: a wave
             // runs below the word, and a wordless run sitting ON the words (a
             // hidden copy's dashes) must not open their canvas copy.
@@ -8652,37 +9693,63 @@ export class TypographyEngine {
             const zs = [z];
             const base = r2.top + h * 0.75;
             if (zone.own && z.top < (zone.own.tail ? base : z.bottom)) {
-              const gL = rect.left, gR = rect.left + (targetW || rect.width);
+              // (An accent of the glyph beside it, at the end of this span, is out
+              // of its layout — tuckAccent — but in its width: the letters end where
+              // that glyph begins. Cut as if they ran under it, the bracket before an
+              // "x̄" showed its canvas copy too, R73.)
+              const gL = rect.left;
+              let gR = rect.left + (targetW || rect.width);
+              if (entry.accent && zone.own.left < gR && zone.own.left > gR - h * 0.8) gR = Math.max(gL, zone.own.left);
               let up = null;
               if (zone.own.left >= gR - 1 && z.left < gR) up = { ...z, left: Math.min(gR, zone.own.left) };
               else if (zone.own.right <= gL + 1 && z.right > gL) up = { ...z, right: Math.max(gL, zone.own.right) };
               if (up && zone.own.tail) zs.splice(0, 1, { ...up, bottom: Math.min(z.bottom, base) }, { ...z, top: base });
               else if (up) zs.splice(0, 1, up);
+              // Under the middle of the line stands a glyph of the NEXT one, a
+              // numerator or a bar: its box begins at this line's feet, and a
+              // sliver of them showed. No ink of it is over this baseline (R73).
+              else if (!zone.own.tail && z.top > r2.top + h * 0.5 && z.bottom > r2.bottom) {
+                // (A pixel more, where that box is still blank: on a fraction of one
+                // the feet showed as pale specks at some zooms.)
+                const feet = Math.max(feetAt, Math.min(feetAt + 0.75, z.top + (z.bottom - z.top) * 0.1));
+                if (feet > z.top && feet < z.bottom) zs.splice(0, 1, { ...z, top: feet });
+              }
             }
-            for (const c of zs) {
-              if (c.right <= L || c.left >= R || c.bottom <= T || c.top >= B || c.bottom <= c.top) continue;
-              pieces = pieces.flatMap(([l, t, r, b]) => {
-                if (c.right <= l || c.left >= r || c.bottom <= t || c.top >= b) return [[l, t, r, b]];
-                const zt = Math.max(t, c.top), zb = Math.min(b, c.bottom);
-                // Empty pieces are dropped HERE: a zero- or negative-width one still
-                // "intersects" the next zone and splits again, 4x per zone — a line
-                // of many kept runs hung the page for over a minute.
-                return [[l, t, r, zt], [l, zb, r, b], [l, zt, Math.min(r, c.left), zb], [Math.max(l, c.right), zt, r, zb]]
-                  .filter(([pl, pt, pr, pb]) => pr > pl && pb > pt);
-              });
-            }
+            for (const c of zs) cutOut(c);
           }
-          for (const [l, t, r, b] of pieces) {
+          const paint = (l, t, r, b) => {
             // No shade; or the innermost fill under the span is paper (a
             // white box inside a grey panel, recorded so the panel's colour
             // does not win); or this piece — cut around a kept run — lies
             // off the shade, where the clamps below would reach past it
             // (R55 review): paper white, exactly the piece.
-            if (!shade || !shade.color) { box(l, t, r, b); continue; }
+            if (!shade || !shade.color) { box(l, t, r, b); return; }
             const il = Math.max(l, shade.left), it = Math.max(t, shade.top), ir = Math.min(r, shade.right), ib = Math.min(b, shade.bottom);
-            if (il >= ir || it >= ib) { box(l, t, r, b); continue; }
+            if (il >= ir || it >= ib) { box(l, t, r, b); return; }
             box(il, it, ir, ib, shade.color);
             box(l, t, r, it); box(l, ib, r, b); box(l, it, il, ib); box(ir, it, r, ib);
+          };
+          for (const [l, t, r, b, up, down] of pieces) {
+            // A side piece reaches a pixel into the one above and below it: edge
+            // to edge on a fraction of a pixel, each covers part of it and the
+            // canvas showed through, a dashed hairline along the feet of the line
+            // (R73). Here, not in the cut: pieces that overlap are all split by
+            // the next cut, and many cuts made thousands. Never into another cut:
+            // beside one the seam is covered up to it, or the hairline ran on
+            // along the rest of the line.
+            const y0 = up ? Math.max(T, t - 1) : t, y1 = down ? Math.min(B, b + 1) : b;
+            const near = up || down ? cuts.filter((c) => c.right > l && c.left < r && c.bottom > y0 && c.top < y1) : [];
+            if (!near.length) { paint(l, y0, r, y1); continue; }
+            paint(l, t, r, b);
+            for (const [from, to] of [[y0, Math.min(b, t + 1)], [Math.max(t, b - 1), y1]]) {
+              if (from >= t && to <= b) continue; // no piece at this edge
+              let x = l;
+              for (const c of near.filter((q) => q.bottom > from && q.top < to).sort((p, q) => p.left - q.left)) {
+                if (c.left > x) paint(x, from, c.left, to);
+                x = Math.max(x, c.right);
+              }
+              if (x < r) paint(x, from, r, to);
+            }
           }
         }
         // Width pass: restore the span's pristine rendered width (the font swap
@@ -8712,8 +9779,6 @@ export class TypographyEngine {
         // word-spacing against targetW erases the stale scale: glyphs render
         // at their natural advances (matching the canvas letters) and the
         // spaces absorb the justification surplus, exactly like the canvas.
-        const mode = this.#settings.fontMode ?? "original";
-        const isBundled = mode !== "original" && Boolean(FONT_STACKS[mode]);
         const baseSpacingEm = FONT_BASE_WORD_SPACING[mode] ?? 0;
         for (const { pair, rect, rect2, targetW, fontPx: measuredFontPx } of batch) {
           const span = pair.div;
@@ -8755,7 +9820,13 @@ export class TypographyEngine {
           if (spaces >= 1) {
             const raw = (targetW - natural) / spaces;
             const fontPx = measuredFontPx || rect.height;
-            const minTrim = isBundled ? baseSpacingEm * fontPx : rect.height * -MAX_SPACE_TRIM;
+            // (A document's face with a WIDE space gives that back first: its words
+            // stood apart by the PDF's own positions, and with the space's full
+            // width kept the letters were squeezed by a tenth — R73, a private
+            // paper. Down to TRIMMED_SPACE_EM, no closer than most faces print.)
+            const ownSpace = isBundled || raw >= 0 ? null : embeddedSpaceEm(span);
+            const minTrim = isBundled ? baseSpacingEm * fontPx
+              : Math.min(rect.height * -MAX_SPACE_TRIM, ownSpace === null ? 0 : (TRIMMED_SPACE_EM - ownSpace) * fontPx);
             let perSpace = Math.min(rect.height * MAX_SPACE_STRETCH, Math.max(minTrim, raw));
             // A bundled face squeezed hard to its line (--scale-x well under 1)
             // squeezes its spaces with it: (space + spacing) x scale came to
@@ -8765,15 +9836,20 @@ export class TypographyEngine {
             // the glyphs give up the difference. Solved exactly: with N the
             // natural width, T the target, k spaces, f the font size and s the
             // spacing, (space + s) T / (N + s f k) = gap.
-            if (isBundled && fontPx > 0 && targetW > 0) {
-              const spEm = spaceEmOf(span, mode);
-              if (spEm > 0) {
+            // The document's own face too: bolder first letters take their width
+            // out of the spaces, and on a line TeX had already set tight the words
+            // all but touched (R73, a public paper). Only so far as costs the
+            // glyphs EMBEDDED_SQUEEZE of their width. (A run of two or three words
+            // between formulas too, "is reweighted as"; not a token and a sign.)
+            if (fontPx > 0 && targetW > 0 && (isBundled || raw < 0 || spaces >= 3 || /[A-Za-zÀ-ɏ]{2}[.,;:]? [A-Za-zÀ-ɏ]{2}/.test(span.textContent))) {
+              const spEm = isBundled ? spaceEmOf(span, mode) : embeddedSpaceEm(span);
+              if (spEm > 0 || (!isBundled && spEm === 0)) {
                 const carried0 = natural + perSpace * spaces;
                 const gapEm = (spEm + perSpace / fontPx) * (targetW / carried0);
                 const den = targetW - MIN_WORD_GAP_EM * fontPx * spaces;
                 if (gapEm < MIN_WORD_GAP_EM && den > 0) {
                   const sEm = (MIN_WORD_GAP_EM * natural - spEm * targetW) / den;
-                  if (sEm * fontPx > perSpace && sEm < 0.5) perSpace = sEm * fontPx;
+                  if (sEm * fontPx > perSpace && sEm < 0.5) perSpace = isBundled ? sEm * fontPx : Math.max(perSpace, Math.min(sEm * fontPx, (targetW / EMBEDDED_SQUEEZE - natural) / spaces));
                 }
               }
             }

@@ -28,7 +28,11 @@ code, fonts, or assets.
   Scholar, and links served as `attachment` downloads) opens in the FixateScholar viewer —
   nothing is ever saved to disk just by clicking a link; the toolbar download button
   saves a copy explicitly. Per-site bypass list, per-document one-time "open in native viewer"
-  escape hatch, and a context-menu fallback.
+  escape hatch, and a context-menu fallback. When an address ending in `.pdf` turns out to be
+  a web page (a sign-in, a bot check, a repository's file view), the tab goes to that page; when
+  a server fails for a moment or answers byte-range requests wrongly, the document is asked for
+  again before anything is reported as an error. Works in private windows too, once you allow the
+  extension there.
 - **Plays well with other PDF tools**: a master **Open PDFs in FixateScholar** switch
   (popup and options) governs interception. Turn it off and PDFs open in the browser's
   built-in viewer instead — so its PDF tools (including Gemini's "ask about this PDF")
@@ -52,6 +56,8 @@ code, fonts, or assets.
   year — before it is shown, so a card is either this paper or the document's own entry,
   clearly labelled, and never a confident near-miss. It **never scrolls the PDF to the bibliography**, even for a citation
   whose entry couldn't be parsed (that shows an honest placeholder card instead).
+  From the keyboard, Tab goes from citation to citation, Enter opens the card (the same
+  as a click, its lookup included) and Escape closes it and returns to the citation.
 - **Copy a paragraph, get a paragraph**: a PDF stores typeset lines, so copying normally
   pastes the shape of the page — one fragment per line, hyphens and all
   (`sub- sequently`). FixateScholar rebuilds the paragraph: each one copies as a single
@@ -96,11 +102,11 @@ Local files never leave the machine.
 
 **2. One reference lookup, when you click a citation.** Not on hover, not on
 page load, not in the background, and never for a whole bibliography at once —
-one click by you is one lookup. What is sent is the reference's title, first
+one click by you (or Enter on a citation) is one lookup. What is sent is the reference's title, first
 author and year, as printed in the document's own bibliography. Results are
 cached on this computer (matches 30 days, misses 7) so reopening a paper sends
 nothing again, and **Options → Reference lookups → "Clear stored lookups"**
-empties that cache.
+empties that cache. A private window stores nothing.
 
 ### Who sees a lookup
 

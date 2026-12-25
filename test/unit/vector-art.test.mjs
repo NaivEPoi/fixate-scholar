@@ -1,12 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { artUnder, barsNear, vectorArt } from "../../extension/viewer/typography/vector-art.mjs";
+import { artUnder, barsNear, misnamedWords, printedWords, vectorArt } from "../../extension/viewer/typography/vector-art.mjs";
 
 // The operator ids vector-art.mjs reads; the values only need to be distinct.
 const OPS = {
   save: 10, restore: 11, transform: 12, paintFormXObjectBegin: 74, paintFormXObjectEnd: 75,
   beginAnnotation: 80, endAnnotation: 81, setFillRGBColor: 59, setStrokeRGBColor: 58, constructPath: 91, clip: 30, eoClip: 31, beginGroup: 76, endGroup: 77,
-  stroke: 20, closeStroke: 21, fill: 22, fillStroke: 24, eoFill: 23, endPath: 28, setLineWidth: 2,
+  stroke: 20, closeStroke: 21, fill: 22, fillStroke: 24, eoFill: 23, endPath: 28, setLineWidth: 2, paintSolidColorImageMask: 90,
 };
 const list = (...ops) => ({ fnArray: ops.map((o) => o[0]), argsArray: ops.map((o) => o[1]) });
 const path = (op, box) => [OPS.constructPath, [op, [null], box]];
@@ -178,8 +178,54 @@ test("bars through, under and around the line count; a distant one does not", ()
   assert.deepEqual(barsNear(bars, item), [[70, 98.6, 75, 99.1], [60, 102, 140, 102.4], [50, 109, 150, 109.4]]);
 });
 
+test("a rule drawn as a stretched one-pixel image mask is a bar (R73)", () => {
+  const bars = [];
+  vectorArt(list(
+    [OPS.save, []], [OPS.transform, [0.1, 0, 0, 0.1, 0, 0]], [OPS.transform, [400, 0, 0, -4, 700, 960]], [OPS.paintSolidColorImageMask, []], [OPS.restore, []],
+    [OPS.save, []], [OPS.transform, [40, 0, 0, 30, 70, 300]], [OPS.paintSolidColorImageMask, []], [OPS.restore, []], // a block, no rule
+  ), OPS, undefined, bars);
+  assert.deepEqual(bars.map((b) => b.map((v) => +v.toFixed(2))), [[70, 95.6, 110, 96]]);
+  assert.equal(barsNear(bars, item).length, 1);
+});
+
 test("a bar must run along the text, not just touch it", () => {
   const bars = [];
   vectorArt(list(path(OPS.fill, [148, 102, 160, 102.4])), OPS, undefined, bars);
   assert.deepEqual(barsNear(bars, item), []);
+});
+
+test("a bar clear of the letters counts where it only reaches under the word's end (R73)", () => {
+  const bars = [];
+  // The bar of a root on the next line, and one a letter's width away from the word.
+  vectorArt(list(path(OPS.fill, [148, 96, 160, 96.4]), path(OPS.fill, [158, 95, 180, 95.4])), OPS, undefined, bars);
+  assert.deepEqual(barsNear(bars, item), [[148, 96, 160, 96.4]]);
+});
+
+test("misnamedWords: small capitals of a font the text layer folds into the roman (R73)", () => {
+  const O = { ...OPS, setFont: 37, showText: 44 };
+  const type = (t, wide = 0) => [...t].map((c) => c === " " ? -300 : { unicode: c, originalCharCode: c.charCodeAt(0), width: 400 + wide });
+  const page = (wide) => printedWords(list(
+    [O.setFont, ["roman", 10]], [O.showText, [type("a real deal is made here as")]],
+    [O.save, []], [O.setFont, ["caps", 10]], [O.showText, [type("Real", wide)]], [O.restore, []], [O.showText, [type("again")]],
+  ), O);
+  assert.ok(page(60).get("roman").words.has("again"), "the font is restored with the state");
+  const items = [{ fontName: "roman", str: "a real deal is made here as Real" }, { fontName: "roman", str: "again" }];
+  assert.deepEqual([...misnamedWords(page(60), items).get("roman")], ["Real"]);
+  assert.equal(misnamedWords(page(0), items), null, "the same letters embedded twice are no other face");
+  assert.equal(misnamedWords(page(60), [...items, { fontName: "caps", str: "Real" }]), null, "a word its own font's item holds is named rightly");
+  assert.deepEqual([...misnamedWords(page(60), [...items, { fontName: "caps", str: "Other" }]).get("roman")], ["Real"], "a font named elsewhere still counts");
+  // ...and one a formula names in capitals and the sentence under it names again:
+  // two printed, one of them said to be capitals.
+  const twice = printedWords(list(
+    [O.setFont, ["roman", 10]], [O.showText, [type("a real deal is made here as")]],
+    [O.setFont, ["caps", 10]], [O.showText, [type("Real", 60)]], [O.showText, [type("Real", 60)]],
+  ), O);
+  assert.deepEqual([...misnamedWords(twice, [...items, { fontName: "caps", str: "Real" }]).get("roman")], ["Real"]);
+  assert.equal(misnamedWords(null, items), null);
+});
+
+test("artUnder: a circle round a narrow digit is its art, one beside it is not (R73)", () => {
+  const one = { transform: [6, 0, 0, 6, 100, 200], width: 2.4, height: 6 };
+  assert.ok(artUnder([[96.8, 197.7, 105.6, 206.5]], one));
+  assert.equal(artUnder([[102, 197.7, 110.8, 206.5]], one), null);
 });

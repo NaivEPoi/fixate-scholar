@@ -8918,3 +8918,377 @@ has its ink one row past the cut, until the detail canvas is drawn there.
 Widening every cut by a row of the capped canvas would show more of the
 canvas's glyphs along each bar in view, to fix what is only seen for the
 moment a scroll outruns the detail canvas.
+
+### R73 — documents that would not load, and a review of the whole project
+
+Asked for: better performance and security, and the PDFs that sometimes do not
+load. The project was read area by area, each finding was checked against the
+code or in a browser before anything was changed, and the changes were reviewed
+again afterwards.
+
+#### Why a PDF did not load
+
+`test/loadmatrix.mjs` is new: a local server that misbehaves one way per row,
+each address opened as a real navigation, normal and private window. On v1.5.0
+ten kinds ended on an error or on nothing:
+
+- **An address ending in `.pdf` that is a web page** (a repository's file view, a
+  sign-in, a bot check). The rule that catches `.pdf` links has to act before
+  there is an answer, so the viewer was handed HTML and gave up.
+- **A server that advertises byte ranges and answers them wrongly**: the whole
+  file again, a redirect to another host, a dropped connection. PDF.js gives up
+  the document for one bad part.
+- **One passing failure**, a 503 or a dropped connection. Nothing asked twice.
+- **A private window**: no document at all. An extension page cannot be shown in
+  a private tab unless the manifest says `"incognito": "split"`.
+- **A PDF that starts the browser** (a link in a mail, a file on the desktop). The
+  redirect rules were session rules, gone at every start until the worker had run.
+  Kept rules turned out not to be enough: the first address is asked for before the
+  browser applies an extension's rules, and the PDF opened natively. The worker
+  loads such a tab once more when the browser starts (`reopenEarlyTabs`).
+  `test/coldstart.mjs` starts a browser on each kind of address; v1.5.0 fails it.
+  It goes by "pdf" in the address, since nothing else tells a native PDF tab from
+  a web page: one with no such sign ("/paper/1") stays native at a start, and the
+  same link works from then on.
+
+`viewer/load-recovery.mjs` runs only after PDF.js has failed. It asks the server
+for the first kilobyte and does what the answer calls for: open the document
+again in one piece, ask again after a moment (three questions at most), give the
+tab to the page itself, or say that it failed, with "try again" beside the native
+viewer. The rules are dynamic now, kept by the browser across a restart, and
+written only when they differ. A `.pdf` address found to be a page is left alone
+until the browser closes, but an answer that IS a PDF is still taken, so the same
+link works after signing in. In a private window the rule names the tab, never
+the address, because all windows share the rules. A server that makes up a new
+address each time cannot be recognised by it: a tab's third hand-over in a
+minute goes to the browser (the matrix's row made 162 requests before that). A
+bypass entry the browser refuses (a signed link
+of 1000 characters passed the 2 KB limit on a compiled pattern) used to undo
+ALL rules at the next start; it no longer can.
+
+Cookies were suspected and are not the cause: the viewer's request carries them,
+`SameSite=Strict` ones included. A site that insists on the Referer of the page
+the link was on stays out of reach over https, because the browser drops it on
+the way into an extension page; that tab goes to the site's own answer.
+
+#### Security and privacy
+
+- **The hand-over itself needed one more step.** The browser treats a navigation
+  that starts in a page with access to every site as the site's own, so the first
+  version sent `SameSite=Strict` cookies: any web page could have sent a tab
+  through the viewer to have them attached. Measured, and now done by way of
+  `viewer/leave.html`, a sandboxed page with no origin and no access. The matrix
+  has rows for it, over http and https, for a download started that way, and for
+  the reader pressing Stop.
+- With both lookup switches off nothing is sent any more; "Cite" still asked
+  Crossref.
+- A DOI printed in a document could file one paper's record under another's name
+  in the lookup cache. A shared entry is now checked against the reference it is
+  used for.
+- A private window stores no lookups and leaves no address in the rules.
+- A lookup's time limit covers the answer's body, not only its headers; two
+  patterns that took quadratic time on a long page are bounded.
+- The two files the setup script downloaded unchecked are pinned by SHA-256; the
+  release workflow's actions are pinned by commit and hold only the rights they
+  use.
+
+#### Speed
+
+- A page's text and annotations are read once per document, not at each pass. A
+  kept answer still arrives in a task of its own: given at once, the restore and
+  the rebuild of a page shared one frame, and frames of 36-43 ms became 48-60.
+- A font arriving, a structure hint and the detail canvas at high zoom each
+  re-process the pages they concern, not every rendered page. The last could
+  repeat without end on a page whose ink could not be read.
+- The packaged zip is 6.3 MB instead of 7.5 (the published v1.5.0, both packed on
+  Linux): source maps, fixtures and the PDF.js debugger are left out.
+- Measured, four runs each in turn, first pass over 12 pages: neurips 2401 to
+  2342 ms of main-thread time, neurips20 2896 to 2553 ms.
+
+Looked at and left: the engine's own operator list for a page is a second parse
+in the worker. PDF.js keeps one list per rendering intent, so sharing it means
+patching the renderer, for time that is not the main thread's.
+
+#### Citations from the keyboard
+
+Tab goes from citation to citation, one stop each and none on the PDF's own link
+under it; Enter opens the card with the focus in it, Escape closes it, and Tab
+past its last control goes on from the citation. The place is kept apart from
+the element, since a zoom takes a page's citations away before they are built
+again. `test/keyboard.mjs` checks it with real key presses.
+
+#### Also fixed
+
+- When writing highlights into a PDF fails, PDF.js saves the ORIGINAL bytes as if
+  nothing had happened, over an earlier save that had them. That is refused, and
+  the reader is told.
+- Titles and names in scripts other than Latin make lookup keys and match;
+  accents no longer decide a match.
+- A local `SCAN.PDF`, or one opened at `#page=2`, is taken like any other.
+
+#### Found by looking at the pages
+
+The gate's visual read, at the pixels a real display gets, found faults that
+v1.5.0 has too. (A headless browser reports an 800x600 screen and PDF.js caps a
+canvas by the screen's size: until the harness said 1920x1080, the captures were
+soft and hid them.) Each was confirmed at high zoom beside the same words with
+reading mode off.
+
+- **Redrawn words stood up to 2 px off their line.** The margin was sampled from
+  canvas ink, a noisy median, against a face ratio measured at 1000 px, while the
+  browser rounds a face's ascent to whole pixels at the size in use. It is now
+  the baseline the PDF states, against the face laid out at that size.
+  `test/baseline.mjs` reads both pictures; v1.5.0 fails it.
+- **Italics slanted twice** where the PDF's own face is already italic.
+- **Letters lost** where a font maps a glyph to a control character: the word
+  stays as printed now.
+- **Marks clipped by a neighbour's cover**: underscores, commas and full stops at
+  the foot of their box, subscripts under a line with a low cover, the feet of
+  tall brackets, and hairlines between two pieces of one cover.
+- **Letters drawn twice** beside a symbol whose text box is wider than its glyph,
+  a math letter stored under a wrong code among them.
+- **Colour from the wrong ink**: black words on a highlighter's stroke came out
+  olive, and a comma after a coloured link took the link's colour.
+- **An accent set before its math letter** landed a letter's width off.
+- **A reference's colour ran into the next paragraph** from a lettered section
+  range broken over two lines ("II-B-" over "II-C.").
+- **A watermark on the slant, or a left-column line running over the gutter,
+  joined the two columns**, and a displayed equation beside it got emphasis.
+- **A paragraph's short first sentence stood plain** when it could pass for a
+  run-in heading; one with a verb in it no longer can.
+
+- **A root, a sum or a tall bracket bared the line above it.** Such a sign hangs
+  from its baseline, and its text box stands over its ink. The cut in the covers
+  is now where the document's own face says the ink is; for a sign whose font
+  names no character, where the page's ink is. The hook of an italic f over a
+  bracket is spared the same way.
+- **A synthetic slant was lost**: a name the PDF prints by shearing an upright
+  face was redrawn upright.
+- **The arXiv stamp up the margin split the first page's footnote** in two, and
+  one line of it was emphasised.
+- **Headings, labels and names taken for prose**: the second line of an italic
+  heading with the other column's rows between, an italic run-in heading that
+  fills its line or wraps, the first line of a legend or a two-line table label,
+  a pseudocode listing known only by its line numbers, an ACM concepts line with
+  one semicolon, a second title page's authors, a formula whose face draws a
+  slash under the code of "=", and an italic field name hard against its object.
+- **Prose taken for a label**: a one-line sentence after a bold lead, a list
+  item's first line above a figure, and "Figure N <verb> ..." opening a section.
+- **References cut short**: "Section C.1" was coloured to the C, "Later van
+  Hasselt (2010)" from the "Later", and a reference broken after a capital
+  ("E-" over "quations") not at all.
+
+And from the second set of pages:
+
+- **Words closed up on each other.** A line whose words had to be made narrower was
+  squeezed letters and spaces alike. Where the document's own space is wide it now
+  gives way first, down to a quarter of an em; where the squeeze is slight the
+  space keeps its least width and the letters give a little.
+- **Small capitals came out as ordinary letters.** PDF.js reads two fonts of one
+  name as one, so a line says "as Ideal" where the page prints the word in small
+  capitals. What a page PRINTS in each font is now read from its operator list
+  (`printedWords`), and a line with a word its font never printed stays as it is.
+- **The foot of a hanging sum or root**, a full stop or underscore at the foot of
+  its box, and a bar over a letter just inside a bracket were cut by a cover.
+- **Names in formulas and algorithms**: "R (" in the text's own face, an italic
+  operand between two signs, and an identifier with a hump or an underscore in a
+  face of its own stay as printed.
+- **Paragraph and caption**: a caption set a size smaller took the paragraph
+  under it; it ends with its own rows now. An italic heading in Title Case, a
+  labelled one ("C1 ...") and a run-in head around a name in another face are kept.
+- **One word between two displays, a number with its citation alone on a line** and a run-in
+  "a) Capital ...:" were left plain or uncoloured.
+- **References too long**: "Table 2, 18 are new" and "algorithms CL-ABC" coloured
+  the number or the letters after the reference. "Listing 2" is now red as a whole
+  where the number is a text item of its own.
+- **The last line of an entry at the very foot of a page** was emphasised.
+
+And from the third read, of the first set again on the engine after those fixes:
+
+- **Art round a narrow digit** ("1" in a drawn circle) lost its arcs to the lines
+  above and below; it is seen as art now, as it was round a wide one.
+- **The last glyph of a formula** beside a processed word - a closing quotation
+  mark after a code word, the tail of a subscript f - lost a pixel or two of ink.
+- **A paragraph under a caption set a size smaller** began only at its first
+  wordy line; the lines before it stood plain with the caption.
+- **Prose at a rule**: the last line of a paragraph close over the next listing,
+  and a line far wider than the short rules of a figure beside it, were taken for
+  rows of a table.
+- **"Section 4.4.2." opening a line** was kept as a run-in heading, **"[1936], and
+  Post [1936]."** as arithmetic, and **"), because"** as part of the formula before it.
+- **The navy of one template's citations** read as black where a citation is
+  carried over from the page before and the reading colour does not apply.
+- **From the fourth**: a word alone before a footnote's mark ("library³") was taken
+  for the base of an exponent, ", sending 20,000,000" for arithmetic, and the x of
+  "conv2_x", whose underscore is a drawn rule, for a word. Two rows of
+  `loadmatrix.mjs` failed for the order they ran in (an address an earlier row had
+  taught the worker, a bypass removed a moment before); each has its own state now.
+- **From the fifth**, which took a second set of pages of every document:
+  - *The page under the covers.* Four readers had reported faint marks under one
+    word ("updates") and four times a zoomed capture had shown none: the marks are
+    there at one zoom and not at the next. Two pieces of a cover met 0.02 px apart
+    and the print showed through as a dashed row. The pieces overlap now up to the
+    next cut. `test/seams.mjs` hides the redrawn text and looks for printed
+    letters left uncovered, at three widths; it found four more of the family no
+    reader had seen: a pair of tall brackets in one item and a brace built of pieces,
+    whose boxes stand a line above their ink and opened that line's cover (the
+    brace had lost its own hook to it); and the feet of a line over a fraction.
+    (The detector's own first PASS was blind: it had judged a page with no line
+    processed. A density changed on an open page reaches it only with the
+    photograph, so it varies the width instead, and fails when it saw no line.)
+  - Words between two formulas ("is reweighted as") kept a gap of a tenth of an em;
+    the floor for a word gap held only from three spaces up.
+  - "Unlike" coloured with the citation after it: the section heading's capitals
+    ran into the sentence's.
+  - Kept plain and now emphasised: a passage quoted in a tinted box at a column's
+    foot (taken for a footnote), a word before a key like "[ABC+10]" (for a base
+    with an exponent), a list set in beside printed line numbers (for a table), a
+    definition justified wide (for a table), a paragraph's last word alone on its
+    line in the page's second face, the first line of a note under a listing.
+  - Emphasised and now plain: italic words that are a formula's argument, one line
+    in the middle of a table's note, a footnote over a figure at a column's foot.
+- **From the sixth**, both page sets again, on the engine with all of the above:
+  - A page with a plot of a million drawing operators got its emphasis half a
+    minute after it was drawn (longer still in 1.5.0). The page was parsed a second
+    time for its vector art, 14 s, and every pass waited for it: past 400,000
+    operators that parse is left out. Found because one capture gave up on the page;
+    three repeats had passed. The text layer's own second parse of such a page
+    (11 s) stays: sharing it means hooking PDF.js's text stream.
+  - Mathematics emphasised: an operator's name ending a prose span before its
+    argument ("moreover, diam"), a function's name and bracket before a formula, an
+    index of three letters set at four fifths of the body.
+  - Kept plain and now emphasised: a bullet's line stretched wide before a formula.
+    Now plain: two lines in a row in the middle of a table's note, on a page whose
+    commonest size is the table's.
+  - A review of the fifth read's rules found four that reached too far (italics in
+    the brackets of a small-set abstract; a real table with italic cells; half a
+    line of a note; any bracket in another face); each was narrowed before the
+    captures.
+- **From the seventh**, both page sets on the engine with all of that:
+  - Lost: the hats over the vectors of one public paper's formulas. A bold "x)" in
+    a face of its own passed for a word, and its cover took the accent the page
+    sets over it, an item of its own with no width to keep a cover off. A
+    formula's single letters with their signs stay plain now, and so does
+    whatever opens with a letter under such an accent.
+  - Small capitals redrawn as ordinary letters again, where a formula names the
+    word too: the test for a word in another font (`misnamedWords`) gave up as
+    soon as one item named that font rightly. It counts now.
+  - Kept plain and now emphasised: a section's one-line opening under its heading;
+    a justified line of which a long identifier takes half. Now plain: the "s" of
+    a number's possessive.
+  - The full stop after a coloured link's number took the link's own colour.
+  - Three failures of the lanes were the probes': a hyphenated name opening in I, V, X,
+    L, C, D or M read as a reference to an algorithm of that number (the product had
+    been taught better, its probe had not), and two pieces of prose beside a framed
+    listing read as cells. The seam detector failed on every document for want of its
+    output folder, and on two whose pages are photographs, because Node closes a
+    socket on a message over 4 MB; it takes a page in strips now.
+- **From comparing the citations' click targets with v1.5.0's**, which no lane did:
+  three citations of one public paper had lost theirs. The annotator reads the page row
+  by row, and a row took whatever stood within half a height of its first item - the
+  other column's line, half a pitch up. A line standing just at that distance was cut
+  where a redrawn piece now sits a pixel from a kept one, and "(Glorot et al., 2011b;
+  ..." was no citation any more. Pieces side by side on a line enter a row together now
+  (`linePieces`), and a subscript rides with the words beside it: one that did not had
+  cost a private paper the colour of a reference broken over its columns. The probe counts
+  citations (`citations=`), not only the boxes over them, whose number moves with the
+  emphasis. Against v1.5.0 on all 73 documents: 6677 places, none lost but for words
+  that were no part of the citation ("See", "Unlike").
+- **Doubled letters and cut signs, from a claim that was wrong.** An earlier version of
+  this entry left "the tips of a few letters" bare, as hidden under the redrawn ones.
+  Looked at again with the print and the redrawn text together, two were whole
+  letters printed twice ("is", "w"). `test/seams.mjs` reports both faults now, BARE
+  (print with no cover under a redrawn line) and TAKEN (ink a kept sign loses to a
+  cover), over every page and not a sample. What it found, all of it in v1.5.0 too:
+  - A cover began past its line's first or last letter: beside a math letter whose box
+    is wider than its glyph, under a hanging root or sum, beside a line above or below
+    that only touched its corner, and beside a displayed formula's margin.
+  - The bar of a T under a line set close above it, the tail of a run-in heading's g
+    over the next line's first words, and the ends of a script L whose box stands two
+    pixels higher than its neighbour's: each was cut off by a cover.
+  - A kept run that ends on a slanted letter lost that letter's tip to the comma after
+    it; only runs of one or two characters had been looked after.
+  - Words the engine leaves whole while it works through a page (mathematics, a piece
+    of an address, a table's cell) became obstacles with their own batch. Where a slow
+    machine ended a batch just before one, the word before it had its cover already,
+    and the comma of a citation was gone: one page visit in nine on a processor slowed
+    four times. They are obstacles from the start now (`leftWhole`).
+  - Older PDFs draw every rule as a one-pixel image stretched over it, and the engine
+    had seen none of those: the end of a root's bar was lost under the line above.
+  - The fix for a symbol's box reaching into the next word cost three pages the left
+    serif of a V or a Y: the word before it ends on a space, and the space lay under
+    the letter. Only the comparison of the captures showed it, because the detector
+    counted that space as the word's own; it goes to the last letter now, as the fix
+    does, and finds all seven letters on the engine before.
+  - With the box of a μ right, the unit after it is redrawn, and "1 μPa" had its P in
+    bold. A unit is one word with its micro sign.
+  - Feet and tips of letters set close on a drawn rule stood bare in the margin kept
+    round the rule. More than half of that margin is paper, and is covered now.
+  - One page in a thousand came out with no covers at all, and whole on the next
+    picture. The browser photographs a page now and then before layers the TEST has
+    just shown again are drawn; in 216 pictures of a page being scrolled no cover was
+    missing. The detector looks twice.
+- **An engine review** of the changed code found three small faults, fixed: a
+  recovery's own reopen that failed at once could start a second recovery; BibTeX
+  with no DOI of its own was fetched again each time; an unused export.
+
+Looked at and left: a residue less than a pixel wide beside a kept "×" and at an
+italic f's hook; a line that ends in one word of true small capitals (redrawn,
+they would be ordinary letters); a lettered list set in italics, whose first lines
+read as IEEE's paragraph headings; the first line of a reply letter repeated on
+every letter's page, which is what a running head is; two words the PDF's own text
+runs together. With reading mode off, one paper's letters lose a pixel beside
+its citations - its own link boxes, white and 1 px wide, drawn by PDF.js as the file
+asks (reading mode hides them); the first line of a two-line note right under a listing's rule
+stays plain while its second is emphasised; a line with circled numbers drawn as vector art stays as
+printed, without emphasis, because a cover would take the circles; an index-terms
+line reads as part of its abstract; and "Section 22" of a cited work looks like
+this document's own.
+
+#### Checked
+
+On the final code, the 34 public documents and the 39 of the private corpus:
+
+- `npm test`: 408 pass; naming guard and the 11 vendored patches pass.
+- The probes on every page (1195), plain and with the line option: 73/73 each, no
+  font violation, no text left plain without a reason. The plain skip reasons were
+  compared page by page with v1.5.0's: every page with more plain text has it on
+  purpose (identifiers, notes under tables, run-in heads, author lines).
+- Citations against v1.5.0: 6677 places, none lost (above); the count has not moved
+  since, 2997 public and 3199 private.
+- Looked at: two sets of pages of every document, 1622 images, each beside the
+  same page with reading mode off. After the last read every changed image was
+  found by comparing the pictures (29, 3, then 63 and 5 for the covers) and looked at.
+- `test/seams.mjs` on EVERY page, the public documents at three widths and the
+  private ones at two: 71 of 73 clean. The two others report what is right as it is:
+  underscores drawn as rules, and a euro sign the page builds of a C and two bars,
+  each cut out of the covers and seen whole in the picture.
+- Console silent on 73/73, viewer page and worker, but for the two PDF.js warnings
+  on the reviewed list. Drag selection 73/73.
+- `loadmatrix.mjs` (normal and private window), `keyboard.mjs`, `baseline.mjs`,
+  `highlights.mjs`, `latexdiff.mjs` (light and dark), `diag-dnr.mjs`, `diag-intercept.mjs`,
+  `coldstart.mjs`: pass. The unpacked zip loads and passes the keyboard and highlight checks.
+- `matrix-fonts.mjs`, six faces at three weights: 34/34. (It measured page 14
+  whatever the document; 18 papers have no prose there or no such page. Page 2 now.)
+
+The release workflow's steps were run by hand on Linux, on a clean copy without the
+vendored files (Node 24; the workflow uses 22): fetch, patches, guards, unit tests, tag
+check and package pass, and each pinned action's commit is the one its version tag names.
+
+The last step, which publishes, runs only on a tag. Its commands are the ones that
+published v1.5.0; run from the file with a stand-in for `gh` they pass the tag, the
+title and the one zip, and a tag that is not the manifest's version stops before them.
+What only a tag can show is the job's own permission block, new here, on GitHub.
+
+The browser's own start event was seen by hand, in an Edge with the extension installed
+(1.6.0, unpacked). Started from no process at all by a PDF link, three times (two `.pdf`
+addresses, one with the name in the query): the page itself asked for the file first, and
+the viewer asked for it 0.3 s later. With the process Edge keeps after its window is
+closed, the rules were there and the viewer opened at once. `coldstart.mjs` still sends
+the event itself: an extension given on the command line is installed anew at each start,
+and no way was found to install one for good unattended.
+
+The first try by hand failed, and for the reason R53 gives: that Edge still ran the worker
+it had stored at 0.1.0, through every version since. After an update by replacing the
+files, the extension has to be RELOADED; a restart or a new version number does not do it.
+The note behind the "native" button offered the reload, and its link did it.

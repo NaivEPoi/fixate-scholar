@@ -24,7 +24,7 @@ export const probe = (p) => `(() => {
   if (!div) return { error: "no layer" };
 
   const REF_LEADER = "(?:[Ff]igures?|[Ff]igs?(?:\\\\.|(?=\\\\s))|[Tt]ables?|[Tt]abs?(?:\\\\.|(?=\\\\s))|[Aa]lgorithms?|[Aa]lgs?(?:\\\\.|(?=\\\\s))|[Ll]istings?|[Ss]ections?|[Ss]ecs?(?:\\\\.|(?=\\\\s))|§{1,2}|[Aa]ppendices|[Aa]ppendix|[Aa]pps?(?:\\\\.|(?=\\\\s))|[Ee]quations?|[Ee]qs?(?:\\\\.|(?=\\\\s))|[Cc]hapters?|[Tt]heorems?|[Ll]emmas?|[Dd]efinitions?|[Cc]laims?|Remarks?|Propositions?|Corollar(?:y|ies)|Examples?|Assumptions?|Conjectures?|Observations?|Facts?|Exercises?|Hypothes[ie]s|Propert(?:y|ies)|Notations?|Reductions?|Steps?)";
-  const REF_ROMAN = "(?:(?<=[a-zA-Z~])|\\\\b)[IVXLCDM]{1,8}(?:-[A-Za-z\\\\d]+)?\\\\b(?:\\\\s[A-H](?=[.,;:)]|\\\\s*$))?";
+  const REF_ROMAN = "(?:(?<=[a-zA-Z~])|\\\\b)[IVXLCDM]{1,8}(?:\\\\b(?:\\\\.\\\\d+)+)?(?!-(?![IVXLCDM]+\\\\b)[A-Z]{2})(?:-[A-Za-z\\\\d]+(?:\\\\.\\\\d+)*)?\\\\b(?:\\\\s[A-H](?=[.,;:)]|\\\\s*$))?";
   const REF_NUM = "\\\\d+(?:\\\\.\\\\d+)*(?:-[A-Za-z\\\\d]+)?(?:\\\\([a-z\\\\d]+\\\\)|[a-z](?![a-zA-Z]))?";
   const REF_PAREN_NUM = "\\\\(\\\\d+(?:\\\\.\\\\d+)*[a-z]?\\\\)";
   const REF_ALPHA = "(?:(?<=[a-zA-Z~])|\\\\b)[A-Z]\\\\b(?:\\\\.\\\\d+)?";

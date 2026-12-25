@@ -31,6 +31,11 @@ export class ReferencesFeature {
   #popup;
   #ready = null;
   #annotateGen = 0; // bumped by every reannotateRendered: an older queue stops
+  #annotateQueue = []; // pages the current idle queue has still to annotate
+  // The citation a keyboard reader is on ({ page, index } among its page's tab
+  // stops), or was when they opened its card. Kept apart from the element: a
+  // zoom takes the page's citation layer away long before it is built again.
+  #place = null;
 
   /** Called with the bibliography line boxes (Map<page, boxes>) once known. */
   onRefsRegion = null;
@@ -65,12 +70,21 @@ export class ReferencesFeature {
     this.#popup = new CitationPopup(app);
     // What an in-paper reference points at, on hover (preview.mjs).
     this.#preview = new ReferencePreview(app, this.#popup);
+    // Anywhere else the reader goes ends it; the card, and leaving the card, do not.
+    const ours = (el) => !!el?.closest?.(".fx-cite-hit, .fx-cite-popup");
+    document.addEventListener("focusin", (e) => {
+      if (!ours(e.target) && !ours(e.relatedTarget)) this.#place = null;
+    });
+    document.addEventListener("pointerdown", (e) => {
+      if (!e.target.closest?.(".fx-cite-popup")) this.#place = null;
+    });
   }
 
   onDocumentLoaded(pdfDocument) {
     this.#entries = [];
     this.#sections = [];
     this.#hasBibliography = false;
+    this.#place = null;
     this.#ready = (async () => {
       try {
         const lines = await extractLines(pdfDocument);
@@ -223,14 +237,34 @@ export class ReferencesFeature {
       for (const pv of pages) this.annotatePage(pv);
       return;
     }
-    const queue = this.#byDistanceFromView(pages);
-    const next = () => {
+    this.#annotateQueue = this.#byDistanceFromView(pages);
+    if (this.#annotateQueue.length) this.#annotateWhenIdle(gen);
+  }
+
+  /**
+   * Rebuild hit-targets on these pages only, on the same one-per-idle queue:
+   * added to whatever it still holds, so a pending full run is not dropped.
+   */
+  reannotatePages(list) {
+    if (typeof requestIdleCallback !== "function") {
+      for (const pv of list) this.annotatePage(pv);
+      return;
+    }
+    const running = this.#annotateQueue.length > 0;
+    const add = list.filter((pv) => !this.#annotateQueue.includes(pv));
+    if (!add.length) return;
+    this.#annotateQueue.push(...this.#byDistanceFromView(add));
+    if (!running) this.#annotateWhenIdle(this.#annotateGen);
+  }
+
+  #annotateWhenIdle(gen) {
+    requestIdleCallback(() => {
       if (gen !== this.#annotateGen) return;
-      const pv = queue.shift();
+      const pv = this.#annotateQueue.shift();
+      // Before annotating: a throw must not leave a queue nothing drains.
+      if (this.#annotateQueue.length) this.#annotateWhenIdle(gen);
       if (pv?.textLayer?.div?.childElementCount) this.annotatePage(pv);
-      if (queue.length) requestIdleCallback(next, { timeout: 200 });
-    };
-    requestIdleCallback(next, { timeout: 200 });
+    }, { timeout: 200 });
   }
 
   /** The pages intersecting the viewer's scroll box, then the others by
@@ -433,6 +467,7 @@ export class ReferencesFeature {
         const { cards, indexOf } = this.#buildCards(cite.keys, bracketed, pageView.id);
         if (!cards.length) continue;
         citeRanges.push([cite.start, cite.end]);
+        let stop = true; // one tab stop a citation, on its first box; the card's pager holds the rest
         for (const seg of citeSegs) {
           // Don't annotate the bibliography's own entry "[N]" markers (the engine
           // tags refs-region spans data-fx-refs): the reference list is left as the
@@ -441,7 +476,8 @@ export class ReferencesFeature {
           const localStart = Math.max(0, cite.start - seg.start);
           const localEnd = Math.min(seg.end - seg.start, cite.end - seg.start);
           for (const rect of rangeRects(seg.span, localStart, localEnd)) {
-            hits.push({ rect, cards, index: 0 });
+            hits.push({ rect, cards, index: 0, stop });
+            stop = false;
           }
           // Color the citation text itself. A fixed, high-contrast color (set
           // in overlay.css) — not the document's own link color, which is often
@@ -529,7 +565,8 @@ export class ReferencesFeature {
     // Phase 2 — writes. The hit-targets go in through one fragment (a single
     // insertion instead of one per rect).
     const frag = document.createDocumentFragment();
-    for (const { rect, cards, index } of hits) {
+    let stops = 0;
+    for (const { rect, cards, index, stop } of hits) {
       const a = document.createElement("a");
       a.className = "fx-cite-hit";
       a.style.cssText =
@@ -542,9 +579,34 @@ export class ReferencesFeature {
         e.preventDefault();
         this.#popup.showNow(cards, a, { pinned: true, index });
       });
+      if (stop) {
+        // A link, not a button: Space goes on scrolling the page after a click
+        // has left the focus here.
+        a.tabIndex = 0;
+        const place = { page: pageView.id, index: stops++ };
+        a.addEventListener("focus", () => {
+          if (a.matches(":focus-visible")) this.#place = place; // not after a click
+        });
+        a.setAttribute("role", "link");
+        a.setAttribute("aria-haspopup", "dialog");
+        a.setAttribute("aria-label", `Citation ${cards.map((c) => c.number ?? c.label ?? c.surname ?? "").filter((x) => x !== "").join(", ")}`.trim());
+        a.addEventListener("keydown", (e) => {
+          if (e.key !== "Enter" || e.ctrlKey || e.altKey || e.metaKey) return;
+          e.preventDefault();
+          e.stopPropagation();
+          this.#popup.showNow(cards, a, { pinned: true, index, focus: true });
+        });
+      }
       frag.append(a);
     }
     layer.append(frag);
+    if (this.#place?.page === pageView.id) {
+      const again = layer.querySelectorAll("[tabindex]")[this.#place.index];
+      if (again) {
+        this.#popup.reanchor(again);
+        if (!document.activeElement || document.activeElement === document.body) again.focus({ preventScroll: true });
+      }
+    }
     for (const w of wraps) wrapRange(w.span, w.start, w.end, w.className, null);
 
     // Now that this page's citation hit-targets exist, reconcile the native
@@ -607,6 +669,9 @@ export class ReferencesFeature {
       const val = overlapsCite ? "none" : "";
       a.style.pointerEvents = val;
       box.style.pointerEvents = val;
+      // Nor a second tab stop, one that scrolls away to the bibliography.
+      if (overlapsCite) a.tabIndex = -1;
+      else a.removeAttribute("tabindex");
     }
   }
 }
@@ -758,17 +823,35 @@ export function readingOrder(items, pageRect) {
   // paper); and a tall item seeding a row swallowed every line within half
   // its height.
   const isBody = (it) => it.r.height >= 0.85 * medianH && it.r.height <= 3 * medianH;
+  // ...and whole pieces of a LINE at a time. The other column's line may seed
+  // the row half a height above, and a line standing just there was cut in two
+  // where its own pieces' centres differ by a pixel (a redrawn piece beside a
+  // kept one): "(Glorot et al." went to one row, ", 2011b)" to another, and the
+  // citation was none (R73, a public paper).
   const rows = [];
-  for (const it of sorted) {
-    if (!isBody(it)) continue;
+  for (const unit of linePieces(sorted.filter(isBody), sorted.filter((it) => it.r.height < 0.85 * medianH), mid)) {
     const row = rows[rows.length - 1];
-    if (row && Math.abs(mid(it.r) - row.mid) < 0.5 * Math.max(it.r.height, row.height)) { row.items.push(it); continue; }
-    rows.push({ mid: mid(it.r), height: it.r.height, items: [it] });
+    if (row && Math.abs(unit.mid - row.mid) < 0.5 * Math.max(unit.height, row.height)) { row.items.push(...unit.items); continue; }
+    rows.push(unit);
   }
   for (const it of sorted) {
     if (isBody(it)) continue;
     let best = null, bestD = Infinity;
     for (const row of rows) { const d = Math.abs(mid(it.r) - row.mid); if (d < bestD) { bestD = d; best = row; } }
+    // A small item rides with the words it stands beside: a row's centre may be
+    // the other column's, and nearer to a subscript than its own line's (R73).
+    if (it.r.height <= 3 * medianH) {
+      let near = Infinity, nearRow = null;
+      for (const row of rows) {
+        if (Math.abs(mid(it.r) - row.mid) > 1.5 * row.height) continue;
+        for (const m of row.items) {
+          if (!isBody(m) || Math.max(m.r.left - it.r.right, it.r.left - m.r.right) > 0.8 * it.r.height) continue;
+          const d = Math.abs(mid(it.r) - mid(m.r));
+          if (d < near) { near = d; nearRow = row; }
+        }
+      }
+      if (nearRow && near <= 0.9 * nearRow.height) { best = nearRow; bestD = near; }
+    }
     const reach = it.r.height > 3 * medianH ? it.r.height / 2 : 0.9 * (best?.height ?? it.r.height);
     if (best && bestD <= reach) best.items.push(it);
     else { rows.push({ mid: mid(it.r), height: it.r.height, items: [it] }); rows.sort((p, q) => p.mid - q.mid); }
@@ -906,6 +989,53 @@ export function readingOrder(items, pageRect) {
   // is a line break there, not a hard one (R55).
   if (right[0]) right[0].colStart = true;
   return [...left, ...right, ...tail];
+}
+
+/**
+ * The items (sorted by centre) that stand side by side on one line, joined:
+ * { mid, height, items } each, sorted by centre. Side by side is less than the
+ * gap that parts two columns (0.8 heights); one line is a third of a height of
+ * centre over the whole piece, so text on a slant never chains down the page.
+ * A gap that `small` items of the line fill (a long subscript) is no gap.
+ */
+function linePieces(sorted, small, mid) {
+  const unitOf = new Map();
+  let asks = 5000; // a page's worth many times over; a hostile one stops there
+  const filled = (from, to, c, h) => {
+    if (asks-- <= 0) return false;
+    let lo = 0, hi = small.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (mid(small[m].r) < c - 0.5 * h) lo = m + 1; else hi = m; }
+    const run = [];
+    for (; lo < small.length && run.length < 60 && mid(small[lo].r) < c + 0.5 * h; lo++) if (small[lo].r.right > from && small[lo].r.left < to) run.push(small[lo].r);
+    let end = from;
+    for (const r of run.sort((p, q) => p.left - q.left)) if (r.left - end <= 0.8 * h) end = Math.max(end, r.right);
+    return to - end <= 0.8 * h;
+  };
+  for (const [i, it] of sorted.entries()) {
+    const c = mid(it.r), h = Math.max(it.r.height, 1);
+    let unit = null;
+    for (let k = i - 1; k >= 0 && k >= i - 400; k--) { // bounded: a hostile page stacks thousands
+      const q = sorted[k];
+      if (c - mid(q.r) > 0.35 * h) break;
+      const gap = Math.max(q.r.left - it.r.right, it.r.left - q.r.right);
+      if (gap < -0.5 * h || gap > 8 * h) continue;
+      if (gap > 0.8 * h && !filled(Math.min(q.r.right, it.r.right), Math.max(q.r.left, it.r.left), c, h)) continue;
+      const other = unitOf.get(q);
+      if (other === unit || c - Math.min(other.lo, unit?.lo ?? c) > 0.35 * h) continue;
+      if (!unit) unit = other;
+      else {
+        for (const m of other.items) unitOf.set(m, unit);
+        unit.items.push(...other.items);
+        unit.lo = Math.min(unit.lo, other.lo);
+      }
+    }
+    if (unit) unit.items.push(it);
+    else unit = { lo: c, items: [it] };
+    unitOf.set(it, unit);
+  }
+  return [...new Set(unitOf.values())]
+    .map(({ lo, items }) => ({ mid: lo, height: items.find((it) => mid(it.r) === lo).r.height, items })) // the height of the item it is placed by
+    .sort((p, q) => p.mid - q.mid);
 }
 
 function wrapRange(span, start, end, className, color) {

@@ -9,6 +9,8 @@ import {
   crossrefWork,
   extractBibtexDoi,
   fetchBibtex,
+  fetchDetails,
+  SOURCES_UNAVAILABLE,
   isDisplayComplete,
   lookupReference,
   openAlexAbstract,
@@ -19,7 +21,8 @@ import {
   sanitizeHttpUrl,
   stripJats,
 } from "../../extension/viewer/references/sources.mjs";
-import { bestMatch, scoreResult } from "../../extension/viewer/references/matching.mjs";
+import { cacheKey, readCached, writeCached } from "../../extension/viewer/references/lookup-cache.mjs";
+import { bestMatch, referenceQuery, scoreResult } from "../../extension/viewer/references/matching.mjs";
 
 const RS11 = {
   title: "Applied pi calculus",
@@ -417,6 +420,193 @@ test("openAlexAbstract bounds check prevents array exhaustion and prototype poll
   );
   assert.equal(openAlexAbstract({ word: "not-an-array" }), "");
   assert.equal(openAlexAbstract(null), "");
+});
+
+// ── settings, shared cache keys and stalls ─────────────────────────────────
+
+/** chrome.storage (sync settings + a local cache) and fetch, for one test. */
+async function withWorld({ settings = {}, fetch: fakeFetch }, run) {
+  const map = new Map();
+  const calls = [];
+  const orig = { chrome: globalThis.chrome, fetch: globalThis.fetch, DOMParser: globalThis.DOMParser };
+  globalThis.chrome = {
+    storage: {
+      sync: { get: async (defaults) => ({ ...defaults, ...settings }) },
+      local: {
+        async get(keys) {
+          const hits = [].concat(keys).filter((k) => map.has(k));
+          return Object.fromEntries(hits.map((k) => [k, structuredClone(map.get(k))]));
+        },
+        async set(obj) {
+          for (const [k, v] of Object.entries(obj)) map.set(k, structuredClone(v));
+        },
+        async remove(keys) {
+          for (const k of [].concat(keys)) map.delete(k);
+        },
+      },
+    },
+  };
+  globalThis.fetch = async (url, init) => {
+    calls.push(String(url));
+    return fakeFetch ? fakeFetch(String(url), init) : { ok: false, status: 404 };
+  };
+  try {
+    await run({ map, calls });
+  } finally {
+    Object.assign(globalThis, orig);
+  }
+}
+
+/** OpenAIRE answering with one record that registers no DOI. */
+const openAireOnly = (title) => (url) =>
+  url.includes("api.openaire.eu")
+    ? {
+        ok: true,
+        json: async () => ({
+          response: {
+            results: { result: [{ metadata: { "oaf:entity": { "oaf:result": { title: { $: title } } } } }] },
+          },
+        }),
+      }
+    : { ok: false, status: 404 };
+
+test("with both lookup switches off, no exported function sends a request", async () => {
+  await withWorld({ settings: { scholarLookup: false, openSources: false } }, async ({ calls }) => {
+    const entry = { title: "Silent Lanterns of the Delta", surname: "Moreau", year: "2020", doi: "10.5555/off.1" };
+    assert.equal(await lookupReference(entry), null);
+    assert.equal(await fetchBibtex(entry.doi, null, entry), null);
+    assert.equal(await resolveDoi({ title: "Unlit Harbour Signals", surname: "Moreau" }), null);
+    assert.equal(await fetchDetails(entry, { title: entry.title, snippet: "s" }), false);
+    assert.deepEqual(calls, []);
+  });
+});
+
+test("an entry's printed DOI never files another work's record under that DOI", async () => {
+  const title = "Planting Orchids on Distant Moons";
+  await withWorld({ settings: { scholarLookup: false }, fetch: openAireOnly(title) }, async () => {
+    const card = await lookupReference({ title, doi: "10.1234/victim.7" });
+    assert.equal(card.title, title);
+    assert.equal(card.doi, null);
+    assert.equal(await readCached("doi:10.1234/victim.7"), undefined);
+    // The same again from the stored cache: a hit does not stamp it either.
+    const again = await lookupReference({ title, doi: "10.1234/victim.7", surname: "Nobody" });
+    assert.ok(!again?.doi);
+    assert.equal(await readCached("doi:10.1234/victim.7"), undefined);
+  });
+});
+
+test("a record read through a DOI key has to verify against the entry", async () => {
+  await withWorld({ settings: { scholarLookup: false } }, async () => {
+    await writeCached("doi:10.1234/shared.9", { title: "Weaving Baskets in Zero Gravity" });
+    const card = await lookupReference({ title: "A Careful Survey of Harbor Cranes", doi: "10.1234/shared.9" });
+    assert.notEqual(card?.title, "Weaving Baskets in Zero Gravity");
+  });
+});
+
+test("Scholar BibTeX is not stored under a DOI only the citing entry states", async () => {
+  const page = (url) => ({
+    ok: true,
+    text: async () => (url.includes("output=cite") ? "cite" : "@article{y, title={Moss Clocks}}"),
+  });
+  await withWorld({ fetch: page }, async () => {
+    globalThis.DOMParser = class {
+      parseFromString() {
+        return {
+          querySelectorAll: () => [{ textContent: "BibTeX", getAttribute: () => "/scholar.bib?q=moss" }],
+        };
+      }
+    };
+    const entry = { title: "Moss Clocks", doi: "10.1234/not.moss" };
+    assert.match(await fetchBibtex(entry.doi, { cid: "moss1", title: "Moss Clocks" }, entry), /^@article/);
+    assert.equal(await readCached("doi:10.1234/not.moss"), undefined);
+    assert.match(await readCached("cid:moss1"), /^@article/);
+    // ...but the reference finds it again without the cid, which only the page knew.
+    assert.match(await readCached(`bib:${referenceQuery(entry)}`), /^@article/);
+  });
+  await withWorld({ settings: { scholarLookup: false, openSources: false } }, async () => {
+    const entry = { title: "Moss Clocks of the North", doi: "10.1234/not.moss.2" };
+    await writeCached(`bib:${referenceQuery(entry)}`, "@article{z, title={Moss Clocks of the North}}");
+    assert.match(await fetchBibtex(entry.doi, null, entry), /^@article\{z/);
+  });
+});
+
+test("another work's record under a printed DOI does not stand in for the search", async () => {
+  await withWorld({ settings: { scholarLookup: false } }, async ({ calls }) => {
+    await writeCached("doi:10.1234/full.3", {
+      title: "Knitting Fog into Sweaters",
+      byline: "A Author - 2001",
+      snippet: "s",
+      citedBy: "Cited by 1",
+      pdfUrl: "https://example.org/a.pdf",
+      doi: "10.1234/full.3",
+    });
+    await lookupReference({ title: "Measuring Lighthouse Shadows at Noon", doi: "10.1234/full.3" });
+    assert.ok(calls.some((u) => u.includes("api.crossref.org/works?")), "Crossref was never searched");
+  });
+});
+
+test("another work's BibTeX under a printed DOI is not served to this entry", async () => {
+  await withWorld({ settings: { scholarLookup: false, openSources: false } }, async () => {
+    const theirs = "@article{a, booktitle={Harbor}, title={{Knitting} Fog into Sweaters}}";
+    await writeCached("doi:10.1234/bib.4", theirs);
+    const wrong = { title: "Sorting Pebbles by Their Echoes", doi: "10.1234/bib.4" };
+    assert.equal(await fetchBibtex(wrong.doi, null, wrong), null);
+    await writeCached("doi:10.1234/bib.5", theirs);
+    const right = { title: "Knitting fog into sweaters", doi: "10.1234/bib.5" };
+    assert.equal(await fetchBibtex(right.doi, null, right), theirs);
+  });
+});
+
+test("a lookup with every source off is not remembered as a miss", async () => {
+  await withWorld({ settings: { scholarLookup: false, openSources: false } }, async () => {
+    const entry = { title: "Folding Maps of Imaginary Rivers", surname: "Okafor", year: "2017" };
+    assert.equal(await lookupReference(entry), null);
+    assert.equal(await readCached("Folding Maps of Imaginary Rivers Okafor 2017"), undefined);
+  });
+});
+
+test("BibTeX sitting in a paper's cache slot is not read as its record", async () => {
+  const title = "Counting Tides with Paper Boats";
+  await withWorld({ settings: { scholarLookup: false }, fetch: openAireOnly(title) }, async () => {
+    await writeCached("doi:10.1234/tides.2", "@article{tides}");
+    const card = await lookupReference({ title, doi: "10.1234/tides.2" });
+    assert.equal(card?.title, title);
+  });
+});
+
+test("reading a remembered miss does not restart its seven days", async () => {
+  await withWorld({}, async ({ map, calls }) => {
+    const query = "An Unfindable Treatise on Fog Ng 2019";
+    const at = Date.now() - 6 * 24 * 60 * 60 * 1000;
+    map.set(cacheKey(query), { v: 1, at, q: query, r: null });
+    const entry = { title: "An Unfindable Treatise on Fog", surname: "Ng", year: "2019" };
+    assert.equal(await lookupReference(entry), null);
+    assert.equal(map.get(cacheKey(query)).at, at);
+    assert.deepEqual(calls, []);
+  });
+});
+
+test("a body that stalls after its headers is cut off by the same deadline", { timeout: 3000 }, async (t) => {
+  const origTimeout = AbortSignal.timeout;
+  const keepAlive = setInterval(() => {}, 50); // AbortSignal timers are unref'd
+  // Also on a timeout, where the finally below is never reached.
+  t.after(() => clearInterval(keepAlive));
+  AbortSignal.timeout = () => origTimeout.call(AbortSignal, 20);
+  const stall = (url, { signal }) => ({
+    ok: true,
+    json: () =>
+      new Promise((_, reject) => {
+        if (signal.aborted) reject(signal.reason);
+        signal.addEventListener("abort", () => reject(signal.reason));
+      }),
+  });
+  try {
+    await withWorld({ settings: { scholarLookup: false }, fetch: stall }, async () => {
+      assert.equal(await lookupReference({ title: "Slow Rivers and Slower Replies" }), SOURCES_UNAVAILABLE);
+    });
+  } finally {
+    AbortSignal.timeout = origTimeout;
+  }
 });
 
 

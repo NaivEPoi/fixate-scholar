@@ -100,6 +100,14 @@ export function vectorArt({ fnArray, argsArray }, OPS, view = [-Infinity, -Infin
       case OPS.setFillRGBColor: if (typeof args?.[0] === "string") fill = args[0]; break;
       case OPS.setStrokeRGBColor: if (typeof args?.[0] === "string") stroke = args[0]; break;
       case OPS.setLineWidth: if (args?.[0] >= 0) lineWidth = args[0]; break;
+      // Older PDFs (dvips and a distiller) draw every rule as a one-pixel image
+      // mask stretched over it: a filled bar all the same (R73).
+      case OPS.paintSolidColorImageMask: {
+        const box = clip && !inAnnotation && !WHITE.test(fill) ? intersect(transformBox(ctm, [0, 0, 1, 1]), clip) : null;
+        const w = box ? box[2] - box[0] : 0, h = box ? box[3] - box[1] : 0;
+        if (bars && box && h < THIN && w > 2 * Math.max(h, 0.5)) bars.push(box);
+        break;
+      }
       case OPS.constructPath: {
         const [op, , minMax] = args ?? [];
         const raw = minMax ? transformBox(ctm, minMax) : null;
@@ -182,7 +190,12 @@ export function barsNear(bars, item) {
     const [b0, y0, b1, y1] = bars[i];
     const cy = (y0 + y1) / 2;
     if (cy < lo || cy > hi) continue;
-    if (Math.min(x1, b1) - Math.max(x0, b0) > Math.min(0.5 * h, 0.5 * (b1 - b0))) out.push(bars[i]);
+    // Clear of the letters, over or under them, any of it counts, and what lies
+    // beside the item within the mask's side padding: the end of a root's bar
+    // under the first letter of the line above lost a row of pixels to that
+    // line's cover (R73).
+    const clear = cy < t[5] - 0.15 * h || cy > t[5] + 0.75 * h;
+    if (Math.min(x1, b1) - Math.max(x0, b0) > (clear ? -0.15 * h : Math.min(0.5 * h, 0.5 * (b1 - b0)))) out.push(bars[i]);
   }
   return out;
 }
@@ -210,7 +223,87 @@ export function artUnder(art, item) {
     const ox = Math.min(x1, a1) - Math.max(x0, a0);
     const oy = Math.min(y1, b1) - Math.max(y0, b0);
     if (ox <= 0 || oy < 0.6 * (b1 - b0)) continue;
-    if (ox >= Math.min(0.5 * (a1 - a0), 0.5 * h)) return art[i];
+    // (A narrow digit has less than half an em to give: the circle round a "1"
+    // was no art of its, and the lines above and below cut its arcs off, R73.)
+    if (ox >= Math.min(0.5 * (a1 - a0), 0.5 * h, 0.9 * item.width)) return art[i];
   }
   return null;
+}
+
+/**
+ * What a page PRINTS in each of its fonts: the words, and its small letters'
+ * widths. PDF.js reads two fonts of one name as one in the text layer — a face's
+ * small capitals beside its roman — so an item says "as Ideal", all in the
+ * roman, where the page has "as" and then the word in small capitals; redrawn,
+ * they came out as ordinary letters (R73, a public paper).
+ *
+ * @returns {Map<string, { words: Map<string, number>, widths: Map<string, number> }>} (each word with how often it is printed)
+ */
+export function printedWords({ fnArray, argsArray }, OPS) {
+  const fonts = new Map();
+  const stack = [];
+  let font = null;
+  const count = (own, word) => own.words.set(word, (own.words.get(word) || 0) + 1);
+  for (let i = 0; i < fnArray.length; i++) {
+    const fn = fnArray[i], args = argsArray[i];
+    if (fn === OPS.save) stack.push(font);
+    else if (fn === OPS.restore) { if (stack.length) font = stack.pop(); }
+    else if (fn === OPS.setFont) font = args?.[0] ?? null;
+    else if (fn === OPS.showText && font && Array.isArray(args?.[0])) {
+      let own = fonts.get(font);
+      if (!own) fonts.set(font, (own = { words: new Map(), widths: new Map() }));
+      let word = "";
+      for (const g of args[0]) {
+        if (typeof g === "number") { if (g < -150 && word) { count(own, word); word = ""; } continue; }
+        let u = g?.unicode ?? "";
+        if (u.length === 1 && u >= "\ufb00" && u <= "\ufb06") u = u.normalize("NFKC"); // (a ligature is its letters)
+        if (/^[A-Za-z]+$/.test(u)) {
+          word += u;
+          if (u.length === 1 && u >= "a" && !own.widths.has(u)) own.widths.set(u, g.width);
+        } else if (word) { count(own, word); word = ""; }
+      }
+      if (word) count(own, word);
+    }
+  }
+  return fonts;
+}
+
+/** The words of a page printed in one font and said by its text items to be in
+ *  another, by the font the items claim: font -> words. Null where there is none.
+ *  A word counts when the item's own font never prints it, the font that does
+ *  prints it more often than its items hold it (a formula naming a word in small
+ *  capitals and the sentence under it naming it again), and most of its small letters, two or more, are of another
+ *  width there (a font embedded twice looks the same). */
+export function misnamedWords(printed, items) {
+  if (!(printed?.size > 1)) return null;
+  const said = new Map(); // font -> the words its items hold, and how often
+  for (const it of items) {
+    if (!it?.str) continue;
+    let words = said.get(it.fontName);
+    if (!words) said.set(it.fontName, (words = new Map()));
+    for (const w of it.str.normalize("NFKC").match(/[A-Za-z]{3,}/g) ?? []) words.set(w, (words.get(w) || 0) + 1);
+  }
+  let out = null;
+  for (const [font, words] of said) {
+    const own = printed.get(font);
+    if (!own) continue;
+    for (const w of words.keys()) {
+      if (own.words.has(w)) continue;
+      for (const [name, other] of printed) {
+        if (name === font || !((other.words.get(w) || 0) > (said.get(name)?.get(w) || 0))) continue;
+        let known = 0, apart = 0;
+        for (const c of w) {
+          const a = own.widths.get(c), b = other.widths.get(c);
+          if (a === undefined || b === undefined) continue;
+          known++;
+          if (Math.abs(a - b) >= 15) apart++;
+        }
+        if (apart < 2 || apart <= known * 0.6) continue;
+        out ??= new Map();
+        if (!out.has(font)) out.set(font, new Set());
+        out.get(font).add(w);
+      }
+    }
+  }
+  return out;
 }

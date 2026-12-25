@@ -130,7 +130,7 @@ try {
   await sleep(800);
   let dnrIds = [], dnrDupes = [];
   try {
-    dnrIds = (await sw.ev(`(typeof chrome !== "undefined" && chrome.declarativeNetRequest) ? chrome.declarativeNetRequest.getSessionRules() : []`)).map((r) => r.id).sort((a, b) => a - b);
+    dnrIds = (await sw.ev(`(typeof chrome !== "undefined" && chrome.declarativeNetRequest) ? chrome.declarativeNetRequest.getDynamicRules() : []`)).map((r) => r.id).sort((a, b) => a - b);
     dnrDupes = dnrIds.filter((v, i) => dnrIds.indexOf(v) !== i);
   } catch (e) { dnrIds = ["(SW eval unavailable: " + e.message.slice(0, 50) + ")"]; }
 

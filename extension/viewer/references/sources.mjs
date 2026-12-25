@@ -53,6 +53,7 @@ import {
   queryText,
   referenceQuery,
   scoreResult,
+  titleScore,
 } from "./matching.mjs";
 
 const cache = new Map();
@@ -96,32 +97,44 @@ export function lookupReference(ref) {
     // (body, actions, Cite) into one lookup. The stored cache is what makes
     // reopening a paper free.
     const promise = (async () => {
+      // Keys other entries and documents also write (cid, DOI, title+author):
+      // what comes back has to verify against THIS entry, which may print a
+      // wrong DOI. A string there is Cite's BibTeX, not a record.
+      const shared = async (k) => {
+        const got = await readCached(k);
+        return got && typeof got === "object" && acceptExact(got, ref) ? got : undefined;
+      };
+
       // 1. Check cid first if available (use cid before Canonical Key)
       let remembered;
       if (ref?.cid) {
-        remembered = await readCached(`cid:${ref.cid}`);
+        remembered = await shared(`cid:${ref.cid}`);
       }
 
       // 2. Check direct query in cache
       if (remembered === undefined) {
-        remembered = await readCached(key);
+        const got = await readCached(key);
+        if (typeof got !== "string") remembered = got;
       }
 
       // 3. Check canonical keys in cache (DOI, paper title+author)
       const doi = cleanDoi(ref?.doi);
       if (remembered === undefined && doi) {
-        remembered = await readCached(`doi:${doi}`);
+        remembered = await shared(`doi:${doi}`);
       }
       const pKey = paperAuthorKey(ref);
       if (remembered === undefined && pKey) {
-        remembered = await readCached(pKey);
+        remembered = await shared(pKey);
       }
 
       if (remembered !== undefined) {
-        if (doi && !remembered.doi) remembered.doi = doi;
-        if (ref?.cid && !remembered.cid) remembered.cid = ref.cid;
-        // If query differs from canonical key, ensure alias exists
-        await writeCached(key, remembered);
+        // A remembered miss is not re-stored: that would restart its 7 days
+        // on every click and the paper would never be asked for again.
+        if (remembered) {
+          if (ref?.cid && !remembered.cid) remembered.cid = ref.cid;
+          // If query differs from canonical key, ensure alias exists
+          await writeCached(key, remembered);
+        }
         return remembered;
       }
 
@@ -181,7 +194,9 @@ async function lookup(ref) {
   // stays in place as the fallback.
   if (scholarLookup) rungs.push(["scholar", () => searchScholarSource(ref)]);
   if (!openSources) {
-    if (!rungs.length) return { result: null, complete: true };
+    // Nobody was asked, so there is no miss to remember: stored, it would
+    // outlast the switches being turned back on by up to seven days.
+    if (!rungs.length) return { result: null, complete: false };
   } else {
     const id = arxivId(ref?.raw ?? ref?.title ?? "");
     if (id) rungs.push(["arxiv-id", () => byArxivId(id)]);
@@ -222,7 +237,9 @@ async function lookup(ref) {
         : bestMatch(candidates, ref);
     trail.push(`${name}:${candidates.length}${match ? ":match" : ""}`);
     if (match) {
-      if (!match.doi && ref?.doi) match.doi = cleanDoi(ref.doi);
+      // The entry's printed DOI is NOT copied onto the record: nothing has
+      // verified it, and writeCached would file this record under it for every
+      // other paper citing that DOI. The card takes it from the entry.
       note(trail, "match");
       return { result: match, complete: true };
     }
@@ -357,18 +374,12 @@ const json = (url) =>
   });
 
 /** An AbortSignal that fires at TIMEOUT — the deadline every source shares. */
-function deadline() {
-  const abort = new AbortController();
-  setTimeout(() => abort.abort(), TIMEOUT);
-  return abort.signal;
-}
+const deadline = () => AbortSignal.timeout(TIMEOUT);
 
+// The signal stays armed past the headers: a body that stalls would otherwise
+// hold its host's lane, and every later lookup behind it, until the tab closed.
 function withTimeout(url, headers = { accept: "application/json" }) {
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), TIMEOUT);
-  return fetch(url, { credentials: "omit", headers, signal: abort.signal }).finally(() =>
-    clearTimeout(timer),
-  );
+  return fetch(url, { credentials: "omit", headers, signal: deadline() });
 }
 
 // ── arXiv ──────────────────────────────────────────────────────────────────
@@ -464,31 +475,16 @@ async function searchCrossref(ref) {
   if (isDisplayComplete(ref)) {
     return { exact: true, candidates: [preview(ref)] };
   }
-  // Use cid before Canonical Key
-  if (ref?.cid) {
-    const cached = await readCached(`cid:${ref.cid}`);
-    if (isDisplayComplete(cached)) {
-      return { exact: true, candidates: [cached] };
-    }
-  }
+  // A stored record replaces the search only when it is this entry's work:
+  // the one a wrongly printed DOI leads to would be rejected afterwards, and
+  // the search that finds the right one would never have run.
   const doi = cleanDoi(ref?.doi);
-  if (doi) {
-    const cached = await readCached(`doi:${doi}`);
-    if (isDisplayComplete(cached)) {
-      return { exact: true, candidates: [cached] };
-    }
-  }
   const pKey = paperAuthorKey(ref);
-  if (pKey) {
-    const cached = await readCached(pKey);
-    if (isDisplayComplete(cached)) {
-      return { exact: true, candidates: [cached] };
-    }
-  }
-  const qKey = referenceQuery(ref);
-  if (qKey) {
-    const cached = await readCached(qKey);
-    if (isDisplayComplete(cached)) {
+  // Use cid before Canonical Key
+  for (const k of [ref?.cid && `cid:${ref.cid}`, doi && `doi:${doi}`, pKey, referenceQuery(ref)]) {
+    if (!k) continue;
+    const cached = await readCached(k);
+    if (isDisplayComplete(cached) && acceptExact(cached, ref)) {
       return { exact: true, candidates: [cached] };
     }
   }
@@ -1073,6 +1069,7 @@ export async function resolveDoi(target) {
   if (isDisplayComplete(target)) {
     return null;
   }
+  if (!(await lookupSettings()).openSources) return null;
 
   // 1. Crossref bibliographic match
   try {
@@ -1088,6 +1085,15 @@ export async function resolveDoi(target) {
   } catch {}
 
   return null;
+}
+
+/** Do a BibTeX entry's title and the reference's plainly name different works?
+ *  False when either has none to compare. */
+function otherTitle(bib, ref) {
+  const m = /\btitle\s*=\s*(?:\{((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*)\}|"([^"]*)")/i.exec(bib);
+  const theirs = (m?.[1] ?? m?.[2] ?? "").replace(/[{}\\]/g, "");
+  const ours = queryText(ref?.title || "");
+  return Boolean(theirs && ours) && titleScore(ours, theirs) < 0.45;
 }
 
 /**
@@ -1121,9 +1127,11 @@ export function fetchBibtex(doi, record = null, ref = null) {
   target = ref || record || target;
   let clean = cleanDoi(explicitDoi ?? target?.doi ?? record?.doi ?? ref?.doi);
   let cid = record?.cid ?? target?.cid ?? null;
+  const recordDoi = cleanDoi(record?.doi); // the record's own, not the entry's
   const paperKey = paperAuthorKey(target);
   const refKey = target ? referenceQuery(target) : null;
   // Use cid before Canonical Key:
+  const ownKey = refKey ? `bib:${refKey}` : null; // BibTeX only, and only this reference reads it
   const key =
     (cid ? `cid:${cid}` : null) ??
     (clean ? `doi:${clean}` : null) ??
@@ -1139,23 +1147,31 @@ export function fetchBibtex(doi, record = null, ref = null) {
 
   if (!bibCache.has(key)) {
     const promise = (async () => {
-      // Check persistent storage cache: use cid before Canonical Key
-      let remembered;
-      if (cid) {
-        remembered = await readCached(`cid:${cid}`);
+      // Check persistent storage cache: use cid before Canonical Key. A slot
+      // holds either the BibTeX itself or a record carrying it; a record from
+      // these shared keys has to be the entry's work.
+      const titled = Boolean(target?.title || target?.raw);
+      for (const k of [cid && `cid:${cid}`, key, clean && `doi:${clean}`, ownKey]) {
+        if (!k) continue;
+        const got = await readCached(k);
+        // Bare BibTeX under a doi: key is that DOI's work, which a wrongly
+        // printed DOI makes another one.
+        const bib =
+          typeof got === "string"
+            ? k.startsWith("doi:") && otherTitle(got, target)
+              ? null
+              : got
+            : got && (!titled || acceptExact(got, target))
+              ? got.bibtex
+              : null;
+        if (typeof bib === "string" && bib.startsWith("@")) {
+          if (record) record.bibtex = bib;
+          return bib;
+        }
       }
-      if (!remembered || typeof remembered !== "string" || !remembered.startsWith("@")) {
-        remembered = await readCached(key);
-      }
-      if ((!remembered || typeof remembered !== "string" || !remembered.startsWith("@")) && clean) {
-        const byDoi = await readCached(`doi:${clean}`);
-        if (typeof byDoi === "string" && byDoi.startsWith("@")) remembered = byDoi;
-        else if (byDoi?.bibtex && typeof byDoi.bibtex === "string" && byDoi.bibtex.startsWith("@")) remembered = byDoi.bibtex;
-      }
-      if (remembered && typeof remembered === "string" && remembered.startsWith("@")) {
-        if (record) record.bibtex = remembered;
-        return remembered;
-      }
+      const save = async (text, keys) => {
+        for (const k of new Set(keys.filter(Boolean))) await writeCached(k, text);
+      };
 
       // 1. Google Scholar BibTeX by default (when enabled).
       try {
@@ -1185,14 +1201,16 @@ export function fetchBibtex(doi, record = null, ref = null) {
               if (record) record.bibtex = text;
               if (ref) ref.bibtex = text;
 
-              // Write to cache under key, DOI, and CID
-              await writeCached(key, text);
-              if (clean && key !== `doi:${clean}`) {
-                await writeCached(`doi:${clean}`, text);
-              }
-              if (cid && key !== `cid:${cid}`) {
-                await writeCached(`cid:${cid}`, text);
-              }
+              // Write to cache under key, DOI, and CID. A doi: key takes
+              // only a DOI the BibTeX or the record states itself: the one
+              // the entry prints may name another work, so its BibTeX
+              // goes under the reference's own text instead.
+              const stated = extractedDoi ?? recordDoi;
+              await save(text, [
+                key.startsWith("doi:") ? null : key,
+                stated ? `doi:${stated}` : ownKey,
+                cid && `cid:${cid}`,
+              ]);
 
               // Everything we need is ready — do not send additional queries!
               return text;
@@ -1209,7 +1227,9 @@ export function fetchBibtex(doi, record = null, ref = null) {
       if (record?.bibtex && typeof record.bibtex === "string" && record.bibtex.startsWith("@")) {
         return record.bibtex;
       }
-      if (clean) {
+      // An open source like the rest: with those off, the caller builds the
+      // entry locally and nothing is sent.
+      if (clean && (await lookupSettings()).openSources) {
         try {
           const bibUrl = `https://api.crossref.org/works/${encodeURIComponent(clean)}/transform/application/x-bibtex`;
           const text = await paced(bibUrl, async () => {
@@ -1222,15 +1242,12 @@ export function fetchBibtex(doi, record = null, ref = null) {
             return (await res.text()).trim();
           });
           if (text && text.startsWith("@")) {
-            if (record) record.bibtex = text;
+            // This is the DOI's BibTeX. The record and its cid take it only
+            // when the record says it is that DOI too.
+            const same = recordDoi === clean;
+            if (record && same) record.bibtex = text;
             if (ref) ref.bibtex = text;
-            await writeCached(key, text);
-            if (clean && key !== `doi:${clean}`) {
-              await writeCached(`doi:${clean}`, text);
-            }
-            if (cid && key !== `cid:${cid}`) {
-              await writeCached(`cid:${cid}`, text);
-            }
+            await save(text, [`doi:${clean}`, same && cid && `cid:${cid}`]);
             return text;
           }
         } catch {

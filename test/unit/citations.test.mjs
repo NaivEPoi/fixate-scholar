@@ -182,6 +182,50 @@ test("readingOrder: a wide figure on a two-column page does not interleave the c
   assert.ok(order.indexOf("FIG5") < order.indexOf("L0"), "the figure's rows ride above the left column");
 });
 
+test("readingOrder: a line's pieces stay together when the other column's line stands half a height above (R73)", () => {
+  // The fourth right line is half a height under the left one, in three pieces whose
+  // centres differ by a pixel: one falls inside the row the left line seeds, two outside.
+  const items = [];
+  for (let r = 0; r < 8; r++) {
+    items.push(box(`L${r}`, 50, 100 + r * 14, 240));
+    if (r !== 3) items.push(box(`R${r}`, 320, 100 + r * 14, 240));
+  }
+  items.push(box("(Name", 320, 147.5, 80), box("et al.", 404, 147.5, 40), box(", 2011)", 446, 146.4, 60));
+  const order = readingOrder(items, { left: 0, width: 612 }).map((i) => i.text);
+  assert.deepEqual(order.slice(8), ["R0", "R1", "R2", "(Name", "et al.", ", 2011)", "R4", "R5", "R6", "R7"]);
+});
+
+test("readingOrder: a subscript stays on its line, and the line's end before the next line, wherever the other column stands (R73)", () => {
+  // The piece after the subscript is redrawn, a pixel higher; the citation it opens
+  // ends on the next line. The other column's lines are tried at every height.
+  for (const w of [8, 24]) {
+    for (let off = 0; off < 16; off += 0.1) {
+      const items = [];
+      for (let k = 0; k < 20; k++) items.push(box(`some words of the other column ${k}`, 430, 100 + 16 * k + off, 320, 13.3));
+      for (let k = 0; k < 20; k++) if (k !== 4) items.push(box(`some words of this column ${k}`, 60, 100 + 16 * k, 320, 13.3));
+      items.push(box("where the loss L", 60, 164, 150, 13.3), box("sub", 210, 169, w, 9.3), box("is that of (Name,", 210 + w, 162.7, 100, 13.3));
+      const order = readingOrder(items, { left: 0, width: 816 }).map((i) => i.text);
+      const at = order.indexOf("where the loss L");
+      assert.deepEqual(order.slice(at, at + 4), ["where the loss L", "sub", "is that of (Name,", "some words of this column 5"], `offset ${off.toFixed(1)}, subscript ${w}`);
+    }
+  }
+});
+
+test("readingOrder: a tall sign on a line does not draw the next line into its row (R73)", () => {
+  const items = [box("see (Name", 100, 95, 100), box("SIGN", 252, 89.5, 10, 25), box("et al.,", 202, 98, 48), box("2011) and", 100, 107, 100), box("more", 205, 107, 57)];
+  for (let r = 2; r < 9; r++) items.push(box(`line ${r} of plain words`, 100, 95 + r * 12, 400));
+  const order = readingOrder(items, { left: 0, width: 612 }).map((i) => i.text);
+  assert.deepEqual(order.slice(0, 5), ["see (Name", "et al.,", "SIGN", "2011) and", "more"]);
+});
+
+test("readingOrder: text on a slant does not chain the lines it crosses into one row (R73)", () => {
+  const items = [];
+  for (let r = 0; r < 8; r++) items.push(box(`line ${r}`, 50, 100 + r * 14, 200));
+  for (let k = 0; k < 40; k++) items.push(box("x", 260 + k * 6, 100 + k * 2.5, 6));
+  const order = readingOrder(items, { left: 0, width: 612 }).map((i) => i.text).filter((t) => t !== "x");
+  assert.deepEqual(order, [0, 1, 2, 3, 4, 5, 6, 7].map((r) => `line ${r}`));
+});
+
 test("readingOrder: a tall rotated label does not merge the lines around it into one row (R55)", () => {
   // Two columns of eight lines; a rotated axis title 250 px high stands in the
   // right column beside a centred caption. The right column's "Fig-" line must

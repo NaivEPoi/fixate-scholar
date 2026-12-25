@@ -114,19 +114,35 @@ export function queryVariants(ref) {
   return [strict, ...(bare && bare !== strict ? [bare] : [])];
 }
 
+/** Latin letters that NFKD leaves whole but a source may spell without. */
+const PLAIN = { ı: "i", ø: "o", ł: "l", đ: "d", ß: "ss", æ: "ae", œ: "oe" };
+
 /** Diacritics dropped, punctuation to spaces, case-folded — so "Martín" and
- *  the text layer's "Mart´ın" compare equal, as do "TLS 1.3" and "TLS 1·3". */
+ *  the text layer's "Mart´ın" compare equal, as do "TLS 1.3" and "TLS 1·3".
+ *  Letters of every script are kept: an ASCII-only fold reduced two different
+ *  Chinese titles to the "5G" they shared, and scored them identical. Only the
+ *  Latin/Greek/Cyrillic accent block goes; other scripts' marks are letters. */
 export function fold(s) {
   return String(s || "")
+    .replace(/[´`ˆ˜¨˚ˇ]/g, "")
     .normalize("NFKD")
-    .replace(/\p{M}+/gu, "")
+    .replace(/[\u0300-\u036f]+/g, "")
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/[ıøłđßæœ]/g, (c) => PLAIN[c])
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
     .trim();
 }
 
-const words = (s) => fold(s).split(" ").filter(Boolean);
-const tokens = (s) => new Set(words(s));
+// Chinese and Japanese set no spaces between words, and a line wrap or a comma
+// puts one in at random. Such a title is compared as one run: the same title
+// matches however it was broken, and a different one scores nothing.
+const CJK = "[\\p{scx=Han}\\p{scx=Hiragana}\\p{scx=Katakana}]";
+const CJK_GAP = new RegExp(`(?<=${CJK}\\p{M}*) | (?=${CJK})`, "gu");
+
+/** A title's words. */
+const words = (s) => fold(s).replace(CJK_GAP, "").split(" ").filter(Boolean);
+/** A byline's words, unjoined. */
+const tokens = (s) => new Set(fold(s).split(" ").filter(Boolean));
 
 /** The f-ligatures, longest first. Some PDFs have no mapping for the glyph at
  *  all, so the text layer drops it and leaves a GAP: "Certified email" comes

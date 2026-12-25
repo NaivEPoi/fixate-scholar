@@ -367,6 +367,12 @@ try {
   if (real.length <= 2) {
     for (const m of real) console.log(`  (all captured) [${m.where}/${m.level}] ${m.text.slice(0, 180).replace(/\s+/g, " ")}`);
   }
+  // What the allowlist excused, by entry: the list is reviewed every release, and
+  // a bare count does not say which entry is still earning its place.
+  for (const re of UPSTREAM_ALLOW) {
+    const hits = loud.filter((m) => re.test(m.text));
+    if (hits.length) console.log(`  (excused ${hits.length}x) ${re} e.g. [${hits[0].where}/${hits[0].level}] ${hits[0].text.slice(0, 120).replace(/\s+/g, " ")}`);
+  }
   const seen = new Set();
   for (const m of bad) {
     const k = `${m.where}|${m.level}|${m.text.slice(0, 120)}`;

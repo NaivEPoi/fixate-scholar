@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<!-- The way out of the viewer to a web page (load-recovery.mjs). A sandboxed
+     page of the extension: it has no origin, no access to any site and no
+     extension API, so what it navigates to is sent the cookies any other site
+     would get it, not the extension's. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Opening…</title>
+  <link rel="stylesheet" href="leave.css">
+  <script src="leave.js"></script>
+</head>
+<body>
+  <p>This address did not give FixateScholar a PDF, so your browser is opening it instead.</p>
+  <p><a id="go" rel="noreferrer"></a></p>
+  <p>If it was a download, it is in your browser's downloads and you can close this tab.</p>
+</body>
+</html>

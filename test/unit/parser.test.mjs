@@ -431,6 +431,21 @@ test("findCitations: a space inside the bracket, a compressed year list, an acce
   assert.equal(accented.length, 1);
 });
 
+test("a long run of capitalised words is scanned in linear time", () => {
+  const text = "Ab ".repeat(20000);
+  const t = performance.now();
+  assert.deepEqual(findCitations(text), []);
+  assert.ok(performance.now() - t < 1000, "narrative-citation scan is quadratic again");
+});
+
+test("an unindented list whose lines never close an entry is grouped in linear time", () => {
+  const line = "Abara, K. Lichen maps of the northern shore, 2018, pages 4 to 9";
+  const doc = lines(["References", ...Array(20000).fill(line)]);
+  const t = performance.now();
+  assert.equal(parseReferences(doc).length, 1);
+  assert.ok(performance.now() - t < 2000, "year-boundary grouping is quadratic again");
+});
+
 test("findCitations: numeric range expansion", () => {
   const found = findCitations("Several works [1-3] explore this.");
   assert.deepEqual(found[0].keys, ["1", "2", "3"]);
@@ -625,6 +640,16 @@ test("findInternalRefs matches in-paper pointers, not prose", () => {
   const found = findInternalRefs(text).map(({ start, end }) => text.slice(start, end));
   assert.deepEqual(found, ["Figure 3", "Table 9", "Algorithm 2", "Section 5.1", "Appendix B"]);
   assert.equal(findInternalRefs("the figure shows a table of results").length, 0);
+});
+
+test("findInternalRefs: a bare comma ends a singular reference; a hyphenated name is no numeral (R73)", () => {
+  const refs = (t) => findInternalRefs(t).map(({ start, end }) => t.slice(start, end));
+  assert.deepEqual(refs("Of the 31 cases in Table 4, 17 (54%) are new"), ["Table 4"]);
+  assert.deepEqual(refs("as shown in Figure 6, B"), ["Figure 6"]);
+  assert.deepEqual(refs("in Table 2, 3 and 4 we"), ["Table 2, 3 and 4"]);
+  assert.deepEqual(refs("(Eq. 2, 3) and Tables 2, 3 show"), ["Eq. 2, 3", "Tables 2, 3"]);
+  assert.deepEqual(refs("the algorithms CL-ABC and CL-XYZ are"), []);
+  assert.deepEqual(refs("Tables II-IV and Section V-D, Section III-A2"), ["Tables II-IV", "Section V-D", "Section III-A2"]);
 });
 
 test("findInternalRefs: statement kinds, abbreviated leaders, REVTeX's lettered subsection (R55)", () => {
@@ -1245,6 +1270,13 @@ test("findInternalRefsAcrossBreaks: a reference hyphenated across a line break",
   const t7 = "curve in Fig-\u0000\nt\nt\nure 1. One";
   assert.deepEqual(findInternalRefsAcrossBreaks(t7).map((r) => cut(t7, r)), ["Fig-\u0000\nt\nt\nure 1"]);
   // The continuation is never taken for an intervening line, whatever follows it.
+  // A lettered range broken after its hyphen is no broken word: the short lines
+  // under it were seen through to the next paragraph (R73).
+  const t8 = "as in Sections II-B-\nII-C.\nOur\npebble-sorted";
+  assert.deepEqual(findInternalRefsAcrossBreaks(t8).map((r) => cut(t8, r)), ["Sections II-B-\nII-C"]);
+  // ...but a word can break after its capital.
+  const t9 = "shown. E-\nquations (7) and (8) give";
+  assert.deepEqual(findInternalRefsAcrossBreaks(t9).map((r) => cut(t9, r)), ["E-\nquations (7) and (8)"]);
   const t6 = "see Algo-\nrithm 2.\nthe next line";
   assert.deepEqual(findInternalRefsAcrossBreaks(t6).map((r) => cut(t6, r)), ["Algo-\nrithm 2"]);
 });
@@ -1405,4 +1437,27 @@ test("a plural \"Appendices\" heading ends the bibliography too", () => {
   const { body } = findReferencesBody(doc);
   assert.equal(body.length, 6);
   assert.ok(body.every((l) => !/ppendi|Extra|Sentences/.test(l.text)));
+});
+
+test("a lettered appendix's subsection is one reference, numeral letter or not (R73)", () => {
+  const refs = (t) => findInternalRefs(t).map((r) => t.slice(r.start, r.end));
+  assert.deepEqual(refs("as Section C.1 shows"), ["Section C.1"]);
+  assert.deepEqual(refs("in Sections C.1-C.3 we"), ["Sections C.1-C.3"]);
+  assert.deepEqual(refs("see Appendix A.2.3 for"), ["Appendix A.2.3"]);
+  assert.deepEqual(refs("ends Section IV. The next"), ["Section IV"]);
+});
+
+test("the word opening the sentence is no part of a narrative citation (R73)", () => {
+  const cites = (t) => findCitations(t).map((r) => t.slice(r.start, r.end));
+  assert.deepEqual(cites("done. Later van Berg (2010) argued"), ["van Berg (2010)"]);
+  assert.deepEqual(cites("In Church [1936] it"), ["Church [1936]"]);
+  assert.deepEqual(cites("Early (1999) said"), ["Early (1999)"]);
+});
+
+test("a heading's capitals and the sentence's first word stay out of a citation", () => {
+  const text = "Training Our Model Unlike Peters et al. (2018a) and Radford et al. (2018), we do not.";
+  const found = findCitations(text).map((c) => text.slice(c.start, c.end));
+  assert.deepEqual(found, ["Peters et al. (2018a)", "Radford et al. (2018)"]);
+  const name = "As van der Berg and Long (2010) show";
+  assert.deepEqual(findCitations(name).map((c) => name.slice(c.start, c.end)), ["van der Berg and Long (2010)"]);
 });

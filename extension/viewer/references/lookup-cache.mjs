@@ -22,6 +22,11 @@
 //
 // Local only: chrome.storage.local does not sync, so the record of what was
 // looked up stays on the machine it happened on, and ages out on its own.
+//
+// Nothing at all from a private window: this storage is on disk and shared
+// with the ordinary windows, whatever the manifest's "incognito" says.
+
+import { titleScore } from "./matching.mjs";
 
 const PREFIX = "fx.cite.";
 const INDEX = "fx.cite.index";
@@ -31,13 +36,23 @@ const MISS_TTL = 7 * 24 * 60 * 60 * 1000;
  *  bibliographies; storage.local has room to spare and this keeps it tidy. */
 const CAP = 500;
 
-const area = () =>
-  (typeof chrome !== "undefined" && chrome.storage?.local) || null;
+const disk = () => (typeof chrome !== "undefined" && chrome.storage?.local) || null;
+const area = () => (disk() && !chrome.extension?.inIncognitoContext ? disk() : null);
 
 export function cleanDoi(doi) {
   const m = /\b(10\.\d{4,9}\/[^\s"'<>]+)/.exec(String(doi ?? ""));
   return m ? m[1].replace(/[).,;]+$/, "").toLowerCase() : null;
 }
+
+/** Letters of every script survive: an ASCII-only strip left two different
+ *  Chinese titles that both mention "5G" with one key, and one paper's card. */
+const keyText = (s) =>
+  String(s)
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}_\s]/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
 
 /** Determine paper-author key if title (and optionally author) are present. */
 export function paperAuthorKey(record) {
@@ -49,11 +64,11 @@ export function paperAuthorKey(record) {
     ) {
       return null;
     }
-    const clean = record.trim().toLowerCase().replace(/[^\w\s]/g, "");
+    const clean = keyText(record);
     return clean.length >= 3 ? `paper:${clean}` : null;
   }
   if (typeof record !== "object") return null;
-  const title = (record.title || record.name || record.raw || "").trim().toLowerCase().replace(/[^\w\s]/g, "");
+  const title = keyText(record.title || record.name || record.raw || "");
   let author = "";
   if (record.surname) {
     author = record.surname;
@@ -65,7 +80,7 @@ export function paperAuthorKey(record) {
   } else if (typeof record.byline === "string" && record.byline.trim()) {
     author = record.byline.split(/[-–—,;]/)[0];
   }
-  author = author.trim().toLowerCase().replace(/[^\w\s]/g, "");
+  author = keyText(author);
 
   if (title && author && title.length >= 3 && author.length >= 2) {
     return `paper:${title}:${author}`;
@@ -191,17 +206,18 @@ export async function writeCached(query, result) {
       // If a BibTeX string is being stored and an existing paper record exists, update its bibtex property
       if (typeof result === "string" && result.startsWith("@")) {
         const qKey = cacheKey(query);
-        const existing = await store.get(qKey);
         let targetKey = qKey;
-        let prev = existing?.[qKey]?.r;
-        if (existing?.[qKey]?.alias) {
-          targetKey = cacheKey(existing[qKey].alias);
-          const aliasGot = await store.get(targetKey);
-          prev = aliasGot?.[targetKey]?.r;
+        let entry = (await store.get(qKey))?.[qKey];
+        if (entry?.alias) {
+          targetKey = cacheKey(entry.alias);
+          entry = (await store.get(targetKey))?.[targetKey];
         }
+        const prev = entry?.r;
         if (prev && typeof prev === "object") {
           prev.bibtex = result;
-          await store.set({ [targetKey]: { v: 1, at: Date.now(), q: existing?.[targetKey]?.q || query, r: prev } });
+          // The record keeps its OWN q: writing the alias there would make it,
+          // and every alias pointing at it, read as absent.
+          await store.set({ [targetKey]: { v: 1, at: Date.now(), q: entry.q, r: prev } });
           await touchIndex(store, targetKey);
           return;
         }
@@ -239,10 +255,16 @@ export async function writeCached(query, result) {
       Object.assign(existing, gotAliases);
     }
 
+    // A shared key can lead to another work's record (a mistaken DOI, two
+    // papers of one name). Merging keeps the OLD fields, so such a record
+    // would replace this one; titles that disagree are never merged.
+    const otherWork = (r) =>
+      Boolean(r?.title && result.title) && titleScore(r.title, result.title) < 0.45;
+
     // Find any previously stored record across all candidate keys and alias targets
     let prev = null;
     for (const entry of Object.values(existing)) {
-      if (entry?.r && typeof entry.r === "object") {
+      if (entry?.r && typeof entry.r === "object" && !otherWork(entry.r)) {
         prev = prev ? mergeRecords(prev, entry.r) : entry.r;
       }
     }
@@ -260,7 +282,10 @@ export async function writeCached(query, result) {
 
     // Set alias pointers for all related queries that differ from canonical key
     const aliasesToSet = new Set(candidateQueries);
-    for (const t of aliasTargets) aliasesToSet.add(t);
+    for (const t of aliasTargets) {
+      // Another work's canonical record is left where it is.
+      if (!otherWork(existing[cacheKey(t)]?.r)) aliasesToSet.add(t);
+    }
     if (finalResult.cid) aliasesToSet.add(`cid:${finalResult.cid}`);
     const finalDoi = cleanDoi(finalResult.doi);
     if (finalDoi) aliasesToSet.add(`doi:${finalDoi}`);
@@ -281,7 +306,16 @@ export async function writeCached(query, result) {
 
 /** Insertion order for eviction, in one small key of its own — cheaper than
  *  enumerating every stored entry to find the oldest. */
-async function touchIndex(store, key) {
+// One at a time: the index is a single get-modify-set, and overlapping writes
+// dropped each other's keys, leaving records that were never evicted.
+let indexChain = Promise.resolve();
+function touchIndex(store, key) {
+  const run = indexChain.then(() => updateIndex(store, key));
+  indexChain = run.catch(() => {});
+  return run;
+}
+
+async function updateIndex(store, key) {
   const got = await store.get(INDEX);
   const keys = (got?.[INDEX] ?? []).filter((k) => k !== key);
   keys.push(key);
@@ -295,7 +329,7 @@ async function touchIndex(store, key) {
 
 /** Forget everything (the options page's "clear cached lookups"). */
 export async function clearCached() {
-  const store = area();
+  const store = disk(); // the button in Options works from a private window too
   if (!store) return;
   try {
     const all = await store.get(null);

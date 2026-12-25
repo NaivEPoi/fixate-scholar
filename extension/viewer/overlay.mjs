@@ -9,6 +9,7 @@ import { ReferencesFeature } from "./references/citations.mjs";
 import { HyphenVocabulary, installFlowCopy, loadWordList } from "./copytext.mjs";
 import { extractStructureHints } from "./typography/pdfhints.mjs";
 import { currentFileUrl } from "./file-param.mjs";
+import { installLoadRecovery } from "./load-recovery.mjs";
 import { BUILD } from "../build.mjs";
 
 // Crisper page canvases: PDF.js rasterizes each page at devicePixelRatio.
@@ -209,6 +210,24 @@ function fileAccessHint() {
   return hint;
 }
 
+function showSaveFailedNote() {
+  document.getElementById("fxSaveFailedNote")?.remove();
+  const note = document.createElement("div");
+  note.id = "fxSaveFailedNote";
+  note.className = "fx-load-error";
+  note.setAttribute("role", "alert");
+  note.append("Your highlights and comments could not be written into the PDF. The copy just saved is the document without them. ");
+  const link = document.createElement("a");
+  link.textContent = "Dismiss";
+  link.href = "#";
+  link.addEventListener("click", (e) => {
+    e.preventDefault();
+    note.remove();
+  });
+  note.append(link);
+  document.getElementById("outerContainer")?.prepend(note);
+}
+
 function showFileAccessNote() {
   if (document.querySelector(".fx-file-access")) return; // already explained
   const note = document.createElement("div");
@@ -220,6 +239,10 @@ function showFileAccessNote() {
 
 const app = window.PDFViewerApplication;
 await app.initializedPromise;
+
+// First of all, and before anything here is waited for: a load can fail
+// quickly, and nothing below may stand between the reader and a way out.
+installLoadRecovery(app, { documentUrl: currentFileUrl, onFailed: showLoadError });
 
 const settings = await getSettings();
 
@@ -478,7 +501,7 @@ app.eventBus.on("pagerendered", (evt) => {
   if (!evt.isDetailView || evt.error) return;
   const pageView = app.pdfViewer.getPageView(evt.pageNumber - 1);
   engine.onDetailRendered(pageView).then((reprocessed) => {
-    if (reprocessed) references.reannotateRendered();
+    if (reprocessed) references.reannotatePages([pageView]);
   });
 });
 
@@ -613,17 +636,23 @@ if (typeof document !== "undefined" && document.fonts?.addEventListener) {
     fontsTimer = setTimeout(async () => {
       const faces = [...pendingFaces];
       pendingFaces.clear();
-      await engine.refreshFonts(faces);
-      references.reannotateRendered();
+      const pages = await engine.refreshFonts(faces);
+      if (!pages) references.reannotateRendered();
+      // Every newly reached page loads its own font subsets: rebuilding the
+      // citations of all rendered pages each time was work for nothing. The
+      // page being read is included whatever happened to it.
+      else references.reannotatePages([...new Set([app.pdfViewer.getPageView(app.page - 1), ...pages])].filter(Boolean));
     }, 250);
   });
 }
 
 let lastLoadedDoc = null;
+let saveFailed = false; // PDF.js is about to "save" the bytes as they were loaded
 function handleDocumentLoaded() {
   const doc = app.pdfDocument;
   if (!doc || doc === lastLoadedDoc) return;
   lastLoadedDoc = doc;
+  document.getElementById("fxLoadError")?.remove(); // an earlier document's
   engine.onDocumentLoaded();
   // What the FILE says about its own structure, before anything is classified
   // from geometry: hyperref's named destinations for headings, float captions
@@ -640,6 +669,23 @@ function handleDocumentLoaded() {
     .then(afterEngineChange)
     .catch((e) => console.warn("FixateScholar: structure hints failed", e));
   references.onDocumentLoaded(doc);
+  // When writing the annotated document fails, PDF.js logs it and passes the
+  // ORIGINAL bytes to the download manager as if nothing had happened. The
+  // direct save below has to know which of the two it was given.
+  saveFailed = false;
+  if (!doc.__fxSaveWrapped) {
+    doc.__fxSaveWrapped = true;
+    const origSave = doc.saveDocument.bind(doc);
+    doc.saveDocument = async () => {
+      saveFailed = false;
+      try {
+        return await origSave();
+      } catch (e) {
+        saveFailed = true;
+        throw e;
+      }
+    };
+  }
   // The viewer's 30s render-queue-idle cleanup evicts the document's
   // FontFaces (pdfDocument.cleanup(false)). No font event fires on eviction,
   // so the page being read silently re-renders our overlay spans in a
@@ -660,31 +706,41 @@ if (app.pdfDocument) {
   handleDocumentLoaded();
 }
 
-// Auth-gated or otherwise unfetchable PDFs: offer the native viewer, which
-// re-navigates with the page's own cookies/session semantics.
-app.eventBus.on("documenterror", async () => {
-  if (!chrome.runtime?.sendMessage) return;
+// A document lost for good (load-recovery.mjs has tried what there is to try):
+// say so, and offer another try and the browser's native viewer, which asks for
+// it as a navigation. `failedUrl` may be a file dropped onto the viewer, which
+// neither of the two would bring back.
+async function showLoadError(failedUrl) {
   const url = currentFileUrl();
-  if (!url) return;
+  const own = url && !/^blob:/i.test(failedUrl || "");
   // A local file fails to load for exactly this reason, so say it up front.
   const noFileAccess =
-    url.startsWith("file:") && !(await chrome.extension.isAllowedFileSchemeAccess());
-  if (document.getElementById("fxLoadError")) return;
+    own && url.startsWith("file:") && !(await chrome.extension.isAllowedFileSchemeAccess());
+  document.getElementById("fxLoadError")?.remove();
   const banner = document.createElement("div");
   banner.id = "fxLoadError";
   banner.className = "fx-load-error";
+  banner.setAttribute("role", "alert");
   banner.append("FixateScholar couldn't load this document. ");
-  const link = document.createElement("a");
-  link.textContent = "Open in the browser's native viewer";
-  link.href = "#";
-  link.addEventListener("click", (e) => {
-    e.preventDefault();
-    openNatively(url);
-  });
-  banner.append(link);
+  const action = (text, onClick) => {
+    const link = document.createElement("a");
+    link.textContent = text;
+    link.href = "#";
+    link.addEventListener("click", (e) => {
+      e.preventDefault();
+      onClick();
+    });
+    return link;
+  };
+  if (own) {
+    if (chrome.runtime?.sendMessage) {
+      banner.append(action("Open in the browser's native viewer", () => openNatively(url)), " or ");
+    }
+    banner.append(action("try again", () => window.location.reload()));
+  }
   if (noFileAccess) banner.append(". ", fileAccessHint());
   document.getElementById("outerContainer")?.prepend(banner);
-});
+}
 
 // Direct save to local files (file://) when editing. When saveLocalFile is on,
 // saving an edited local file writes back to the file the reader chose rather
@@ -710,6 +766,8 @@ if (app.downloadManager && typeof app.downloadManager.download === "function") {
   ];
   /** file URL -> FileSystemFileHandle, for this viewer session. */
   const handles = new Map();
+  /** The file URLs this session has already saved into. */
+  const written = new Set();
   /** A handle being chosen right now, awaited by the download that follows. */
   let pending = null;
 
@@ -772,19 +830,29 @@ if (app.downloadManager && typeof app.downloadManager.download === "function") {
 
   app.downloadManager.download = async function fxLocalDownload(data, url, filename) {
     const fileUrl = localUrl(url);
-    if (fileUrl && current.saveLocalFile !== false && data) {
+    const unedited = saveFailed;
+    saveFailed = false;
+    if (unedited) showSaveFailedNote();
+    // Written over a file that already holds an earlier save, the original
+    // bytes would take that save's highlights and comments with them. A file
+    // only just picked holds nothing newer, and may have been emptied by the
+    // picker, so that one still gets them.
+    if (fileUrl && current.saveLocalFile !== false && data && !(unedited && written.has(fileUrl))) {
       const handle = handles.get(fileUrl) ?? (pending ? await pending : null);
       if (!handle && cancelledFor === fileUrl) {
         cancelledFor = null;
         return; // the reader dismissed the dialog: saving was declined
       }
       if (handle) {
+        let writable = null;
         try {
-          const writable = await handle.createWritable();
+          writable = await handle.createWritable();
           await writable.write(data);
           await writable.close();
+          written.add(fileUrl);
           return;
         } catch {
+          await writable?.abort().catch(() => {}); // the file itself is untouched until close()
           // Permission revoked, the file moved, or the disk refused it. The
           // reader still asked to save, so fall through to the download rather
           // than losing their edits to a silent failure.

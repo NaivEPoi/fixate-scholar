@@ -62,7 +62,8 @@ const hasStorage = typeof chrome !== "undefined" && chrome.storage?.sync;
 
 export async function getSettings() {
   if (!hasStorage) return { ...DEFAULTS };
-  const stored = await chrome.storage.sync.get(DEFAULTS);
+  // A profile whose sync store cannot be read still gets a working viewer.
+  const stored = await chrome.storage.sync.get(DEFAULTS).catch(() => null);
   return { ...DEFAULTS, ...stored };
 }
 

@@ -68,6 +68,32 @@ test("clearCached removes all fx.cite.* entries and the index from storage", asy
   }
 });
 
+test("a private window stores nothing and reads nothing, and can still clear", async () => {
+  const { readCached, writeCached } = await import("../../extension/viewer/references/lookup-cache.mjs");
+  const map = new Map([["fx.cite.index", []]]);
+  let touched = 0;
+  const origChrome = globalThis.chrome;
+  globalThis.chrome = {
+    extension: { inIncognitoContext: true },
+    storage: {
+      local: {
+        async get(keys) { touched++; return keys === null ? Object.fromEntries(map) : {}; },
+        async set() { touched++; },
+        async remove(keys) { for (const k of [keys].flat()) map.delete(k); },
+      },
+    },
+  };
+  try {
+    await writeCached("a paper title of some length", { title: "A paper title of some length", cid: "7" });
+    await readCached("a paper title of some length");
+    assert.equal(touched, 0);
+    await clearCached();
+    assert.equal(map.size, 0);
+  } finally {
+    globalThis.chrome = origChrome;
+  }
+});
+
 test("mergeRecords fills missing fields without overwriting existing data", async () => {
   const { mergeRecords } = await import("../../extension/viewer/references/lookup-cache.mjs");
   const existing = {
@@ -254,6 +280,74 @@ test("the cache does not require a DOI to work and deduplicates papers by title 
   } finally {
     globalThis.chrome = origChrome;
   }
+});
+
+/** A chrome.storage.local over a Map. Reads and writes copy, as the real one does. */
+async function withStore(run) {
+  const map = new Map();
+  const origChrome = globalThis.chrome;
+  globalThis.chrome = {
+    storage: {
+      local: {
+        async get(keys) {
+          const hits = [].concat(keys).filter((k) => map.has(k));
+          return Object.fromEntries(hits.map((k) => [k, structuredClone(map.get(k))]));
+        },
+        async set(obj) {
+          for (const [k, v] of Object.entries(obj)) map.set(k, structuredClone(v));
+        },
+        async remove(keys) {
+          for (const k of [].concat(keys)) map.delete(k);
+        },
+      },
+    },
+  };
+  try {
+    await run(await import("../../extension/viewer/references/lookup-cache.mjs"), map);
+  } finally {
+    globalThis.chrome = origChrome;
+  }
+}
+
+test("BibTeX written through an alias leaves the canonical record readable", async () => {
+  await withStore(async ({ readCached, writeCached }) => {
+    const query = "Lichen Maps Abara 2018";
+    await writeCached(query, { title: "Lichen Maps", cid: "C1", doi: "10.1234/abc" });
+    await writeCached("cid:C1", "@article{a}");
+    await writeCached("doi:10.1234/abc", "@article{b}");
+    for (const k of [query, "cid:C1", "doi:10.1234/abc"]) {
+      assert.equal((await readCached(k))?.bibtex, "@article{b}", k);
+    }
+  });
+});
+
+test("a paper key keeps the letters of every script", async () => {
+  const { paperAuthorKey } = await import("../../extension/viewer/references/lookup-cache.mjs");
+  const a = paperAuthorKey({ title: "面向5G网络的认证协议研究", surname: "王" });
+  const b = paperAuthorKey({ title: "面向5G基站的功耗优化方法", surname: "王" });
+  assert.notEqual(a, b);
+  assert.equal(
+    paperAuthorKey({ title: "Über  die Gödel-Zahlen", surname: "Müller" }),
+    "paper:über die gödelzahlen:müller",
+  );
+});
+
+test("overlapping writes all reach the eviction index", async () => {
+  await withStore(async ({ writeCached }, map) => {
+    await Promise.all(Array.from({ length: 20 }, (_, i) => writeCached(`query ${i}`, null)));
+    assert.equal(map.get("fx.cite.index").length, 20);
+  });
+});
+
+test("a record is not merged into another work's, nor that one redirected", async () => {
+  await withStore(async ({ readCached, writeCached }) => {
+    // An alias left pointing at the wrong work.
+    await writeCached("doi:10.1234/x", { title: "Orchids on Distant Moons", cid: "Y" });
+    await writeCached("harbor", { title: "A Survey of Harbor Cranes", doi: "10.1234/x" });
+    assert.equal((await readCached("harbor")).title, "A Survey of Harbor Cranes");
+    assert.equal((await readCached("doi:10.1234/x")).title, "A Survey of Harbor Cranes");
+    assert.equal((await readCached("cid:Y")).title, "Orchids on Distant Moons");
+  });
 });
 
 

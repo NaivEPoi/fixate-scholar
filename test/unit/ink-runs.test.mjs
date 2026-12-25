@@ -85,6 +85,7 @@ test("an edge's tint left over is not ink: green strictly between red and blue",
   // Measured on plain black text, a thin "i" read alone.
   assert.equal(inkColour(ink([185, 54, 0]), 60), null);
   assert.equal(inkColour(ink([0, 33, 65]), 60), null);
+  assert.deepEqual(inkColour(ink([0, 20, 115]), 60), [0, 20, 115]); // a template's navy citations, brighter than any tint (R73)
   assert.equal(inkColour(ink([148, 91, 0]), 60), null);
 });
 

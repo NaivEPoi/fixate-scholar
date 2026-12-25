@@ -42,7 +42,7 @@ const ev = async (expr) => {
   return r.result.value;
 };
 const redirectIds = () =>
-  ev(`chrome.declarativeNetRequest.getSessionRules().then(rs => rs.map(r => r.id).sort((a,b)=>a-b))`);
+  ev(`chrome.declarativeNetRequest.getDynamicRules().then(rs => rs.map(r => r.id).sort((a,b)=>a-b))`);
 
 try {
   let version = null;

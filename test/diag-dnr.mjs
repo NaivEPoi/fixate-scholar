@@ -66,7 +66,7 @@ try {
   const idsOf = (rules) => rules.map((r) => r.id).sort((a, b) => a - b);
   const dupes = (ids) => ids.filter((v, i) => ids.indexOf(v) !== i);
 
-  const before = await ev(`chrome.declarativeNetRequest.getSessionRules().then(rs => rs.map(r => r.id))`);
+  const before = await ev(`chrome.declarativeNetRequest.getDynamicRules().then(rs => rs.map(r => r.id))`);
   console.log("initial session-rule ids:", JSON.stringify(idsOf(before.map((id) => ({ id })))));
 
   // HAMMER: fire many storage writes without awaiting → overlapping
@@ -75,7 +75,7 @@ try {
   await ev(`(() => { for (let i = 0; i < 12; i++) chrome.storage.sync.set({ bypassOrigins: ["https://h" + i + ".example.com"] }); return true; })()`);
   await sleep(2500);
 
-  const after = await ev(`chrome.declarativeNetRequest.getSessionRules()`);
+  const after = await ev(`chrome.declarativeNetRequest.getDynamicRules()`);
   const ids = idsOf(after);
   const d = dupes(ids);
   console.log("after-hammer rule ids:", JSON.stringify(ids));

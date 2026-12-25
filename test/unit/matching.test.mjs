@@ -237,6 +237,22 @@ test("the venue is not part of the search", () => {
   );
 });
 
+test("two different Chinese titles score as different, and one title as itself", () => {
+  const ref = { title: "面向5G网络的认证协议研究", year: "2021" };
+  assert.equal(titleScore(ref.title, "面向5G基站的功耗优化方法"), 0);
+  assert.equal(bestMatch([result("面向5G基站的功耗优化方法", "2021")], ref), null);
+  assert.equal(titleScore(ref.title, ref.title), 1);
+  // A line wrap or a comma in the text layer is not a different title.
+  assert.equal(titleScore(ref.title, "面向 5G 网络的认证\n协议研究。"), 1);
+});
+
+test("letters of other scripts survive folding, and accents still fold", () => {
+  assert.ok(titleScore("Квантовые вычисления и 5G", "Нейронные сети и 5G") < 0.6);
+  assert.equal(titleScore("Schrödinger operators", "Schrodinger operators"), 1);
+  assert.equal(titleScore("Mart´ın's calculus", "Martín's calculus"), 1);
+  assert.equal(titleScore("Bjørner's method", "Bjorner's method"), 1);
+});
+
 test("BibTeX casing braces are not search terms", () => {
   assert.equal(
     referenceQuery({ title: "{DoLTEst}: In-depth downlink negative testing framework for {LTE} devices", surname: "Park", year: "2022" }),
