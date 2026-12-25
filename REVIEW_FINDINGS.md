@@ -9000,8 +9000,8 @@ the way into an extension page; that tab goes to the site's own answer.
 - A font arriving, a structure hint and the detail canvas at high zoom each
   re-process the pages they concern, not every rendered page. The last could
   repeat without end on a page whose ink could not be read.
-- The packaged zip is 6.3 MB instead of 7.5 (the published v1.5.0, both packed on
-  Linux): source maps, fixtures and the PDF.js debugger are left out.
+- The published zip is 5.4 MB instead of 7.5 (v1.6.0 and v1.5.0): source maps,
+  fixtures and the PDF.js debugger are left out.
 - Measured, four runs each in turn, first pass over 12 pages: neurips 2401 to
   2342 ms of main-thread time, neurips20 2896 to 2553 ms.
 
@@ -9287,6 +9287,24 @@ the viewer asked for it 0.3 s later. With the process Edge keeps after its windo
 closed, the rules were there and the viewer opened at once. `coldstart.mjs` still sends
 the event itself: an extension given on the command line is installed anew at each start,
 and no way was found to install one for good unattended.
+
+The option lane does not test what is published: the line classifier's model file is not
+in the repository, so no release holds it, and the option does nothing there (README).
+Tried on a copy without the file (one paper, six pages): the option on gives the same
+emphasis as off, and one console error, the browser's own "Failed to load resource" for
+the missing file. Fixed in 1.6.1: the engine asks the extension's own package whether it
+holds the file, and requests it only then, in a normal and a private window.
+`test/console.mjs --line --ext=<build without the model>` runs the published case; the
+v1.6.0 engine fails it. (The browser does not list an extension's own files among the
+page's resource timings: the check first read those, and called a loaded model missing.)
+
+The gate again for 1.6.1, on a frozen copy of the final tree, both corpora (34 public, 39
+private): plain and option lanes, console, drag selection, the font matrix and the one-off
+checks all pass; skip reasons and citation counts are those of 1.6.0; none of the 1622
+page captures differs from the 1.6.0 gate's, which had been read. The seams check reports
+the same two private pages as before, both right as they are (rules drawn as underscores,
+a sign built of pieces). New lane: the console with the option on, over the public corpus
+on a copy without the model, 34/34 silent.
 
 The first try by hand failed, and for the reason R53 gives: that Edge still ran the worker
 it had stored at 0.1.0, through every version since. After an update by replacing the

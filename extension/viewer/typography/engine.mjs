@@ -67,11 +67,24 @@ const LINE_MODEL_KEEP = { table: 0.75, heading: 0.9 };
 // are never released: the release lifts only the block pass's veto, and
 // every other filter still applies to the span afterwards.
 const LINE_MODEL_RELEASE = { "line-head": { p: 0.95, lower: 4, long: 8 } };
+const LINE_MODEL_PATH = "vendor/model/line-model.json";
+/** Whether the extension's package holds `path`. Asked of the package, since a
+ *  request for a file that is not there is an error in the console whatever the
+ *  caller does with it, and no published build holds the model. */
+function inPackage(path) {
+  return new Promise((resolve) => {
+    chrome.runtime.getPackageDirectoryEntry((dir) => {
+      if (chrome.runtime.lastError || !dir) return resolve(false);
+      dir.getFile(path, {}, () => resolve(true), () => resolve(false));
+    });
+  });
+}
 function ensureLineModel() {
   if (lineModelPromise) return lineModelPromise;
   lineModelPromise = (async () => {
     try {
-      const res = await fetch(new URL("../../vendor/model/line-model.json", import.meta.url));
+      if (!(await inPackage(LINE_MODEL_PATH))) return null;
+      const res = await fetch(new URL(`../../${LINE_MODEL_PATH}`, import.meta.url));
       if (!res.ok) return null;
       lineModelLoaded = loadLineModel(await res.json());
       return lineModelLoaded;

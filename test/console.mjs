@@ -16,6 +16,9 @@
 // Usage: node test/console.mjs <paper|--url=...> [--pages=N] [--all]
 //   --pages=N  visit the first N pages (default 6; --all visits every page)
 //   --label=X  name for the report line (use an rvNN alias for private docs)
+//   --line     the line classifier option on; the report says whether its model loaded
+//   --ext=DIR  another build of the extension, e.g. one without the model file,
+//              which is what is published (with --line: nothing to load, and silent)
 // Exit 1 if anything not on the UPSTREAM allowlist below is reported.
 
 import { spawn } from "node:child_process";
@@ -115,7 +118,8 @@ if (!TARGET) {
   process.exit(2);
 }
 
-const EXT = extensionDir;
+const EXT = ARGV.find((a) => a.startsWith("--ext="))?.slice(6) ?? extensionDir;
+const LINE = ARGV.includes("--line");
 let PORT = 0; // the free port the browser chose (lib/env.mjs devtoolsPort)
 const userDataDir = join(tmpdir(), `fx-con-${process.pid}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -169,8 +173,14 @@ try {
   await swConn.send("Log.enable");
 
   const tab = await http(`/json/new?chrome-extension://${extId}/vendor/pdfjs/web/viewer.html?file=${encodeURIComponent(TARGET)}`, "PUT");
-  const page = connect(tab.webSocketDebuggerUrl, { where: "viewer", onEvent: capture("viewer") });
+  let modelLoaded = false;
+  const onViewer = capture("viewer");
+  const page = connect(tab.webSocketDebuggerUrl, { where: "viewer", onEvent: (m) => {
+    if (m.method === "Network.responseReceived" && m.params.response.url.endsWith("/line-model.json")) modelLoaded = m.params.response.status === 200;
+    onViewer(m);
+  } });
   await page.ready;
+  if (LINE) await page.send("Network.enable");
   await page.send("Runtime.enable");
   await page.send("Log.enable");
   await page.send("Page.enable");
@@ -187,7 +197,7 @@ try {
     const r = await page.send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true });
     return r.result?.value;
   };
-  if (!FXOFF) await ev(`new Promise((r) => chrome.storage.sync.set({ enabled: true }, r))`);
+  if (!FXOFF) await ev(`new Promise((r) => chrome.storage.sync.set({ enabled: true, lineModel: ${LINE} }, r))`);
   await sleep(1500);
 
   let total = 0;
@@ -299,7 +309,7 @@ try {
     await ev(`new Promise((r) => chrome.storage.sync.set({ enabled: false }, r))`);
     await sleep(1500);
     const t0 = Date.now();
-    await ev(`new Promise((r) => chrome.storage.sync.set({ enabled: true }, r))`);
+    await ev(`new Promise((r) => chrome.storage.sync.set({ enabled: true, lineModel: ${LINE} }, r))`);
     for (let i = 0; i < 120 && reprocessMs === null; i++) {
       await sleep(250);
       if ((await viewBolded()) >= before) reprocessMs = Date.now() - t0;
@@ -343,7 +353,7 @@ try {
   const allowed = loud.length - bad.length;
   console.log(
     `${FILTER}: pages=${last}/${total} captured=${real.length} loud=${loud.length} allowed-upstream=${allowed} PROBLEMS=${bad.length}` +
-    (domState ? ` [DOM: bolded=${domState.bolded} processedSpans=${domState.processedSpans} walk=${walkDone} refs=${domState.refsCount} cites=${domState.citesCount} fxOn=${domState.fxOn}]` : "") +
+    (domState ? ` [DOM: bolded=${domState.bolded} processedSpans=${domState.processedSpans} walk=${walkDone} refs=${domState.refsCount} cites=${domState.citesCount} fxOn=${domState.fxOn}${LINE ? ` line-model=${modelLoaded ? "loaded" : "not there"}` : ""}]` : "") +
     (reprocessState ? ` [Reprocess: bolded=${reprocessState.bolded} fxOn=${reprocessState.fxOn} in-view=${reprocessMs === null ? "not back after 30 s" : `${(reprocessMs / 1000).toFixed(1)} s`}]` : ""),
   );
   if (ARGV.includes("--json")) {
